@@ -15,6 +15,7 @@
             [ansatz.core :as a]
             [ansatz.export.codec :as kernel-codec]
             [ansatz.kernel.env :as env]
+            [ansatz.kernel.expr :as ex]
             [ansatz.kernel.name :as nm]
             [boring.core :as boring]
             [hive-schemas.proven :as proven])
@@ -49,6 +50,26 @@
     (binding [*ns* n] (refer 'clojure.core))
     n))
 
+(defn- const-names
+  "Names of every constant a kernel Expr mentions (shared subterms are
+   visited once)."
+  [root]
+  (let [seen (java.util.IdentityHashMap.)
+        out  (volatile! #{})]
+    (letfn [(go [e]
+              (when-not (.containsKey seen e)
+                (.put seen e true)
+                (cond (ex/const? e) (vswap! out conj (str (ex/const-name e)))
+                      (ex/app? e)   (do (go (ex/app-fn e)) (go (ex/app-arg e)))
+                      (ex/lam? e)   (do (go (ex/lam-type e)) (go (ex/lam-body e)))
+                      (ex/forall? e) (do (go (ex/forall-type e)) (go (ex/forall-body e)))
+                      (ex/let? e)   (do (go (ex/let-type e)) (go (ex/let-value e))
+                                        (go (ex/let-body e)))
+                      (ex/mdata? e) (go (ex/mdata-expr e))
+                      (ex/proj? e)  (go (ex/proj-struct e)))))]
+      (go root)
+      @out)))
+
 (defrecord LiveAnsatzEnv []
   ports/IProofEnv
   (overlay [_]
@@ -64,6 +85,11 @@
   ports/IDeclInfo
   (decl-name [_ decl] (str (.name decl)))
   (theorem? [_ decl] (= thm-tag (int (.tag decl))))
+
+  ports/IDeclRefs
+  (refs [_ decl]
+    (vec (into (const-names (.type decl))
+               (some-> (.value decl) const-names))))
 
   ports/IProver
   (define! [_ forms]
