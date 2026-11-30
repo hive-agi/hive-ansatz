@@ -26,12 +26,25 @@
   (theorem? [this decl]
     "True when the decl carries a kernel-checkable proof term."))
 
+(defprotocol IDeclRefs
+  "Optional: which constants a decl's type and value name. Lets an import say
+   WHICH constant a failed theorem was missing."
+  (refs [this decl]
+    "Names (strings) of the constants the decl's type and value refer to."))
+
 (defprotocol IDeclCodec
   "Serialization of opaque decls to/from a durable snapshot file."
   (write-decls! [this path decls]
     "Write decls to `path`. Returns the number written.")
   (read-decls [this path]
     "Read decls from `path`. Returns {:header map :decls [decl ...]}."))
+
+(defprotocol IProofSource
+  "A source that turns a specification into a candidate proof (DIP swap point
+   for proof PROVENANCE — e.g. a Kimina-Prover front)."
+  (propose [this spec]
+    "Given `spec` (an NL string or a malli-derived goal), return a candidate
+     proof artifact (opaque: a Lean term or ansatz-ingestable decl), or nil."))
 
 (defprotocol IProver
   "Kernel surface a lifted foreign function is defined and proven through."
