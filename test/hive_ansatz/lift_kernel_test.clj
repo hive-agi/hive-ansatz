@@ -1,7 +1,7 @@
 (ns hive-ansatz.lift-kernel-test
   "The lift pipeline over the REAL ansatz kernel: the forms a hive-shape tier
    lifts for `add` are defined, the right identity is proven for all
-   naturals, the artifact is persisted through hive-fressian and re-verifies
+   integers (a function lifted from `:int` is typed over `Int`), the artifact is persisted as CBOR and re-verifies
    on import. Measured only when the kernel is on the classpath
    (local.deps.edn); says so when it is not."
   (:require [clojure.test :refer [deftest testing is]]
@@ -24,9 +24,9 @@
 (defn- obligation [theorem prop]
   {:law-id   :foreign/reference.add
    :property {:theorem theorem
-              :params  '[x :- Nat]
+              :params  '[x :- Int]
               :prop    prop
-              :tactics '[(induction x) (all_goals (simp_all [add])) (all_goals (try (omega)))]}})
+              :tactics '[(simp [add])]}})
 
 (defn- temp-store []
   (str (Files/createTempDirectory "lift-store" (make-array FileAttribute 0))))
@@ -35,16 +35,16 @@
   (count (.listFiles (io/file store))))
 
 (deftest ^:kernel add-lifted-by-a-tier-is-proven-and-persisted
-  (let [live-env       (adapter 'hive-ansatz.adapters.ansatz/live-env)
-        fressian-codec (adapter 'hive-ansatz.adapters.ansatz/fressian-codec)]
-    (if-not (and live-env fressian-codec)
+  (let [live-env   (adapter 'hive-ansatz.adapters.ansatz/live-env)
+        cbor-codec (adapter 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor-codec)
       (println "SKIP: the ansatz kernel is not on the classpath; the lift was not measured")
       (let [env    (live-env)
-            codec  (fressian-codec)
+            codec  (cbor-codec)
             store  (temp-store)
             ports  {:prover env :env env :info env :codec codec :store store}
             report (certify/prove-lift! ports the-lift
-                                        (obligation 'hs-lift-add-right-id '(= Nat ((add x) 0) x)))]
+                                        (obligation 'hs-lift-add-right-id '(= Int ((add x) 0) x)))]
         (is (:proven? report) (pr-str report))
         (is (m/validate schema/ArtifactRef (:artifact-ref report)))
         (is (contains? (set (:names report)) "add"))
@@ -57,7 +57,7 @@
           (let [before  (stored-count store)
                 refused (certify/prove-lift! ports the-lift
                                              (obligation 'hs-lift-add-false
-                                                         '(= Nat ((add x) 0) (Nat.succ x))))]
+                                                         '(= Int ((add x) 0) (+ x 1))))]
             (is (false? (:proven? refused)))
             (is (= [:kernel-rejected] (:reasons refused)))
             (is (= before (stored-count store)))))))))

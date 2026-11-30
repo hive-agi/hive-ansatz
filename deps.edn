@@ -9,8 +9,8 @@
   ;; Malli registry, derivation, generation, and test-synthesis bridge.
   io.github.hive-agi/hive-schemas {:mvn/version "0.1.37"}}
 
- ;; Unpublished deps (io.github.hive-agi/hive-fressian, io.replikativ/ansatz)
- ;; are supplied by the untracked local.deps.edn:
+ ;; The prover (org.replikativ/ansatz, 0.2.715 or later) is supplied by the
+ ;; untracked local.deps.edn:
  ;;   clj -Sdeps "$(cat local.deps.edn)" ...
  ;; deps.edn stays :mvn/version-only.
 

@@ -1,27 +1,32 @@
 (ns hive-ansatz.adapters.ansatz
   "Concrete ports for a live replikativ/ansatz environment.
 
-   ONLY this namespace touches ansatz classes; it also needs hive-fressian
-   on the classpath (both arrive via local.deps.edn during dev). Core
-   namespaces stay host-neutral.
+   ONLY this namespace touches ansatz classes (ansatz arrives via
+   local.deps.edn during dev). Core namespaces stay host-neutral. It needs
+   an ansatz that ships `ansatz.export.codec` (measured on 0.2.715).
 
    LiveAnsatzEnv wraps the global a/ansatz-env atom: overlay reads the
    kernel Env's local constant map; add-decl! swaps an immutable
    addConstant result back into the atom; verify delegates to the kernel
-   checker. AnsatzFressianCodec registers the ansatz kernel-type handler
-   domain into hive-fressian and speaks its envelope format."
+   checker. AnsatzCborCodec writes declarations as one CBOR item, an
+   envelope `{:header {:format :ansatz-decls} :items [decl ...]}`, through
+   the kernel element codec ansatz publishes for embedders."
   (:require [hive-ansatz.ports :as ports]
-            [hive-fressian.codec :as codec]
-            [hive-fressian.registry :as registry]
             [ansatz.core :as a]
+            [ansatz.export.codec :as kernel-codec]
             [ansatz.kernel.env :as env]
             [ansatz.kernel.name :as nm]
-            [ansatz.export.storage]
-            [hive-schemas.proven :as proven]))
+            [boring.core :as boring]
+            [hive-schemas.proven :as proven])
+  (:import [java.nio.file Files OpenOption]
+           [java.io File]))
 
-(registry/register! :ansatz/kernel
-  {:write-handlers @#'ansatz.export.storage/ansatz-element-write-handlers
-   :read-handlers @#'ansatz.export.storage/ansatz-element-read-handlers})
+(def ^:private kernel-registry
+  "The CBOR tag registry carrying the kernel element types (Name, Level,
+   Expr, ConstantInfo, RecursorRule)."
+  (delay (kernel-codec/install-elements (boring/tag-registry))))
+
+(def ^:private envelope-format :ansatz-decls)
 
 (def ^:private thm-tag 2)
 
@@ -72,13 +77,27 @@
     (kernel-env)
     (proven/proof-failure theorem params prop tactics)))
 
-(defrecord AnsatzFressianCodec []
+(defrecord AnsatzCborCodec []
   ports/IDeclCodec
   (write-decls! [_ path decls]
-    (:count (codec/write-envelope! path {:format :ansatz-decls} decls)))
+    (let [items (vec decls)
+          file (File. ^String (str path))]
+      (some-> (.getParentFile file) .mkdirs)
+      (Files/write (.toPath file)
+                   ^bytes (boring/encode {:header {:format envelope-format}
+                                          :items items}
+                                         {:registry @kernel-registry})
+                   ^"[Ljava.nio.file.OpenOption;" (make-array OpenOption 0))
+      (count items)))
   (read-decls [_ path]
-    (let [{:keys [header items]} (codec/read-envelope path)]
-      {:header header :decls items})))
+    (let [bytes (Files/readAllBytes (.toPath (File. ^String (str path))))
+          {:keys [header items]} (boring/decode bytes {:registry @kernel-registry})]
+      (when-not (= envelope-format (:format header))
+        (throw (ex-info "Not an ansatz declaration envelope"
+                        {:error :hive-ansatz/unknown-envelope
+                         :path (str path)
+                         :header header})))
+      {:header header :decls (vec items)})))
 
 (defn live-env [] (->LiveAnsatzEnv))
-(defn fressian-codec [] (->AnsatzFressianCodec))
+(defn cbor-codec [] (->AnsatzCborCodec))
