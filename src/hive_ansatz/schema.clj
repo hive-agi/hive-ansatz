@@ -21,7 +21,8 @@
    given keeps only those names; `:exclude` drops names from whatever is kept."
   [:map
    [:include {:optional true} [:set :string]]
-   [:exclude {:optional true} [:set :string]]])
+   [:exclude {:optional true} [:set :string]]
+   [:generated? {:optional true} :boolean]])
 
 (def ImportPlan
   "Pure decision: which decls an import will add vs skip."
@@ -44,7 +45,8 @@
    [:added [:vector DeclName]]
    [:skipped [:vector DeclName]]
    [:all-verified :boolean]
-   [:results VerifyResults]])
+   [:results VerifyResults]
+   [:missing {:optional true} [:map-of :string [:vector :string]]]])
 
 ;; ── A lifted foreign function, proven and persisted ─────────────────────────
 

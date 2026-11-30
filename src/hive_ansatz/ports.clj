@@ -26,6 +26,12 @@
   (theorem? [this decl]
     "True when the decl carries a kernel-checkable proof term."))
 
+(defprotocol IDeclRefs
+  "Optional: which constants a decl's type and value name. Lets an import say
+   WHICH constant a failed theorem was missing."
+  (refs [this decl]
+    "Names (strings) of the constants the decl's type and value refer to."))
+
 (defprotocol IDeclCodec
   "Serialization of opaque decls to/from a durable snapshot file."
   (write-decls! [this path decls]
