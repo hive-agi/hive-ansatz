@@ -17,7 +17,7 @@
 (defn- resolve-default-ports []
   (try
     (let [live-env (requiring-resolve 'hive-ansatz.adapters.ansatz/live-env)
-          codec (requiring-resolve 'hive-ansatz.adapters.ansatz/fressian-codec)
+          codec (requiring-resolve 'hive-ansatz.adapters.ansatz/cbor-codec)
           e (live-env)]
       {:env e :info e :codec (codec) :prover e})
     (catch Throwable t

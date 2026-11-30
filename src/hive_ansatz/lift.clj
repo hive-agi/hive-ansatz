@@ -18,7 +18,7 @@
 (defn artifact-file
   "File name an address is stored under inside a store directory."
   [address]
-  (str (subs address (count "sha256:")) ".fressian"))
+  (str (subs address (count "sha256:")) ".cbor"))
 
 (m/=> artifact-file [:=> [:cat schema/ContentAddress] :string])
 
