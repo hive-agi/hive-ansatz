@@ -84,19 +84,43 @@
     (is (= (set (vals (rules/theorem-names)))
            (theorem-names-in-development)))))
 
+(def ^:private data-types
+  "Binder types that name a parameter of the statement, not a hypothesis:
+   predicates, expressions, effects, statements, variables."
+  #{'Nat 'Stmt
+    '(arrow Nat Prop)
+    '(arrow (arrow Nat Nat) Prop)
+    '(arrow (arrow Nat Nat) Nat)
+    '(arrow (arrow Nat Nat) (arrow Nat Nat))})
+
+(defn- theorem-hypotheses
+  "The hypothesis types the theorem for `rule` quantifies, as a multiset of
+   printed forms: every binder whose type is not a parameter type."
+  [rule]
+  (->> (:paramv (get soundness/statements rule))
+       (partition 2)
+       (map second)
+       (remove data-types)
+       (map pr-str)
+       frequencies))
+
+(defn- table-premises
+  "The premise forms the rule table lists for `rule`, as a multiset."
+  [rule]
+  (->> (:premises (rules/rule rule)) (map (comp pr-str :kernel)) frequencies))
+
 (deftest parity-premises-are-the-ones-quantified
-  (testing "every premise a rule owes is a binder its theorem quantifies"
-    (let [by-name (into {} (map (fn [f] [(second f) f])) (soundness/all-theorem-forms))]
-      (doseq [r rules/rule-ids
-              :let [form (get by-name (rules/theorem-name r))
-                    params (second (rest form))
-                    types (into #{} (comp (partition-all 2) (map second) (map pr-str))
-                                params)]
-              ;; the frame premises are obligations of the statement, not
-              ;; binders of its theorem; the rest must all be quantified.
-              premise (remove #(= :frame (:id %)) (:premises (rules/rule r)))]
-        (is (contains? types (pr-str (:kernel premise)))
-            (str (name r) "/" (name (:id premise)) " is not a premise of its theorem"))))))
+  (doseq [r rules/rule-ids
+          :let [hyps (theorem-hypotheses r)
+                table (table-premises r)]]
+    (testing (str (name r) ": every hypothesis of the theorem is a table premise")
+      (is (empty? (remove (set (keys table)) (keys hyps)))
+          (pr-str (remove (set (keys table)) (keys hyps)))))
+    (testing (str (name r) ": every table premise is a hypothesis of the theorem")
+      (is (empty? (remove (set (keys hyps)) (keys table)))
+          (pr-str (remove (set (keys hyps)) (keys table)))))
+    (testing (str (name r) ": with the same multiplicity")
+      (is (= table hyps)))))
 
 ;; ------------------------------------------------------------------
 ;; (c) the kernel round trip
