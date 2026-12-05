@@ -1,17 +1,20 @@
 (ns hive-ansatz.cbc.soundness-test
   "The CbC rule set, three ways.
 
-   (a) the pure rule table, which needs no prover at all;
-   (b) lockstep parity between that table and the kernel development — the
-       same eight rules, the same premise ids, the same theorem names, so a
-       rule added or dropped on one side fails here;
-   (c) the kernel round trip: the committed `.cbor` certificate is re-imported
-       into a fresh environment, every theorem in it must re-verify, and the
-       verified theorem names must equal the rule table's.
+   (a) the pure rule table, which needs no prover;
+   (b) parity between that table and the kernel development: the same eight
+       rules, the same theorem names, the same conclusions, and premises
+       equal to theorem hypotheses as sets in both directions;
+   (c) the kernel round trip (`^:kernel`): the development is replayed from
+       source, and the committed `.cbor` certificate must hold exactly the
+       development constants the eight theorems depend on, each equal to
+       its kernel-checked source constant; its theorems re-verify on
+       import; no axiom is reachable; every proved name is accounted for.
 
-   (b) and (c) are `^:kernel` and say so when ansatz is not on the classpath."
-  (:require [clojure.test :refer [deftest testing is]]
+   (c) says so when ansatz is not on the classpath."
+  (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure.test :refer [deftest testing is]]
             [hive-ansatz.cbc.rules :as rules]
             [hive-ansatz.cbc.soundness :as soundness]))
 
@@ -23,24 +26,32 @@
   (testing "the CbC tutorial's eight rules, in its order"
     (is (= [:skip :assign :seq :case :loop :call :weaken :strengthen]
            rules/rule-ids))
-    (is (= rules/rule-ids (vec (keys rules/rules))))))
+    (is (= (set rules/rule-ids) (set (keys rules/rules))))))
 
 (deftest every-rule-owes-its-own-premises
-  (testing "each rule carries the side conditions CbC states for it"
+  (testing "each rule carries the premises CbC states for it"
     (is (= [:skip] (rules/premise-ids :skip)))
-    (is (= [:assign :frame] (rules/premise-ids :assign)))
-    (is (= [] (rules/premise-ids :seq)))
-    (is (= [:coverage :branch1 :branch2] (rules/premise-ids :case)))
-    (is (= [:init :exit :frame :body-inv :body-dec] (rules/premise-ids :loop)))
-    (is (= [:pre :post :frame] (rules/premise-ids :call)))
+    (is (= [:assign] (rules/premise-ids :assign)))
+    (is (= [:sub-1 :sub-2] (rules/premise-ids :seq)))
+    (is (= [:coverage :branch-1 :branch-2] (rules/premise-ids :case)))
+    (is (= [:init :exit :inv :dec] (rules/premise-ids :loop)))
+    (is (= [:pre :contract :post] (rules/premise-ids :call)))
     (is (= [:weaken :sub] (rules/premise-ids :weaken)))
     (is (= [:sub :strengthen] (rules/premise-ids :strengthen)))))
 
 (deftest the-loop-owes-termination
-  (testing "body-dec is a premise of the loop rule, not an assumption"
-    (is (some #{:body-dec} (rules/premise-ids :loop)))
-    (is (= :own (:frame (rules/rule :assign))))
-    (is (= :none (:frame (rules/rule :skip))))))
+  (testing "the variant premise is a premise of the loop rule"
+    (is (some #{:dec} (rules/premise-ids :loop))))
+  (testing "the variant's lower bound is discharged by its Nat type, and said so"
+    (is (= #{:bound} (set (keys (:abstracted (rules/rule :loop))))))
+    (is (every? #(nil? (:abstracted (rules/rule %))) (remove #{:loop} rules/rule-ids)))))
+
+(deftest the-table-claims-no-frame
+  (testing "no rule carries a frame premise or a frame field"
+    (is (not-any? #(= :frame (:id %)) (mapcat :premises (vals rules/rules))))
+    (is (not-any? #(contains? % :frame) (vals rules/rules)))
+    (is (not (str/includes? (pr-str (map :kernel (mapcat :premises (vals rules/rules))))
+                            "fr ")))))
 
 (deftest the-table-is-well-formed
   (is (true? (rules/well-formed?)))
@@ -54,35 +65,25 @@
   (is (every? #(str/starts-with? (str %) "hs-cbc-") (vals (rules/theorem-names)))))
 
 ;; ------------------------------------------------------------------
-;; (b) lockstep parity with the kernel development
+;; (b) parity with the kernel development
 ;; ------------------------------------------------------------------
 
-(defn- deriving-constructors
-  "The `d<rule>` constructor forms of the development, as data. A
-   constructor form is `(d<rule> [name type] ...)`; the rest of the
-   inductive is the parameter vector, the `fr` field and the doc."
-  []
-  (->> (rest soundness/derives-form)
-       (filter seq?)
-       (map first)
-       (filter #(str/starts-with? (name %) "d"))
-       set))
-
 (defn- theorem-names-in-development
-  "Theorem names the development actually proves."
+  "Theorem names the development proves."
   []
-  (into #{} (keep (fn [f] (when (and (seq? f) (= 'a/theorem (first f))) (second f)))
-                  (soundness/all-theorem-forms))))
-
-(deftest parity-rules-and-constructors
-  (testing "exactly one d<rule> constructor per table rule, and no others"
-    (is (= (set (map (fn [r] (symbol (str "d" (name r)))) rules/rule-ids))
-           (deriving-constructors)))))
+  (into #{} (keep (fn [f] (when (and (seq? f) (= 'a/theorem (first f))) (second f))))
+        (soundness/all-theorem-forms)))
 
 (deftest parity-table-and-theorems
   (testing "the theorems proved are exactly the table's theorem names"
     (is (= (set (vals (rules/theorem-names)))
            (theorem-names-in-development)))))
+
+(deftest parity-conclusions
+  (testing "each rule's conclusion is its theorem's statement"
+    (doseq [r rules/rule-ids]
+      (is (= (:conclusion (rules/rule r)) (:prop (get soundness/statements r)))
+          (name r)))))
 
 (def ^:private data-types
   "Binder types that name a parameter of the statement, not a hypothesis:
@@ -96,13 +97,14 @@
 (defn- theorem-hypotheses
   "The hypothesis types the theorem for `rule` quantifies, as a multiset of
    printed forms: every binder whose type is not a parameter type."
-  [rule]
-  (->> (:paramv (get soundness/statements rule))
-       (partition 2)
-       (map second)
-       (remove data-types)
-       (map pr-str)
-       frequencies))
+  ([rule] (theorem-hypotheses soundness/statements rule))
+  ([statements rule]
+   (->> (:paramv (get statements rule))
+        (partition 2)
+        (map second)
+        (remove data-types)
+        (map pr-str)
+        frequencies)))
 
 (defn- table-premises
   "The premise forms the rule table lists for `rule`, as a multiset."
@@ -122,6 +124,13 @@
     (testing (str (name r) ": with the same multiplicity")
       (is (= table hyps)))))
 
+(deftest parity-detects-an-extra-hypothesis
+  (testing "a binder added to a theorem is seen as a hypothesis the table lacks"
+    (let [widened (update-in soundness/statements [:case :paramv] into
+                             ['hg1 '(forall [s (arrow Nat Nat)] (arrow (P s) (hprop g1 s)))])]
+      (is (= (table-premises :case) (theorem-hypotheses :case)))
+      (is (not= (table-premises :case) (theorem-hypotheses widened :case))))))
+
 ;; ------------------------------------------------------------------
 ;; (c) the kernel round trip
 ;; ------------------------------------------------------------------
@@ -129,25 +138,79 @@
 (defn- adapter [sym]
   (try (requiring-resolve sym) (catch Throwable _ nil)))
 
-(deftest ^:kernel the-certificate-re-verifies-every-theorem
-  (let [live-env (adapter 'hive-ansatz.adapters.ansatz/live-env)
+(defn generated-theorem-names
+  "Theorem names the kernel generates for the declared inductives and
+   definitions: per constructor `sizeOf_spec`, and `inj`/`injEq` when it has
+   fields; per definition its equation lemmas `eq_1` and `eq_def`."
+  []
+  (let [{:keys [inductives definitions]} (soundness/declared)]
+    (into #{}
+          (concat
+           (for [[ind ctors] inductives
+                 [c nfields] ctors
+                 suffix (cond-> ["sizeOf_spec"] (pos? nfields) (into ["inj" "injEq"]))]
+             (str ind "." c "." suffix))
+           (for [d definitions suffix ["eq_1" "eq_def"]]
+             (str d "." suffix))))))
+
+(deftest ^:kernel the-certificate-is-the-kernel-checked-source
+  (let [run-all! (adapter 'hive-ansatz.cbc.driver/run-all!)
+        live-env (adapter 'hive-ansatz.adapters.ansatz/live-env)
         codec-fn (adapter 'hive-ansatz.adapters.ansatz/cbor-codec)]
-    (if-not (and live-env codec-fn)
-      (println "SKIP: the ansatz kernel is not on the classpath; the certificate was not re-verified")
-      (let [path (.getPath (clojure.java.io/resource "hive_ansatz/cbc/rules_soundness.cbor"))
+    (if-not (and run-all! live-env codec-fn)
+      (println "SKIP: the ansatz kernel is not on the classpath; the certificate was not checked")
+      (let [lookup (adapter 'hive-ansatz.cbc.driver/lookup)
+            closure (adapter 'hive-ansatz.cbc.driver/dependency-closure)
+            development-closure (adapter 'hive-ansatz.cbc.driver/development-closure)
+            axioms-in (adapter 'hive-ansatz.cbc.driver/axioms-in)
+            same-constant? (adapter 'hive-ansatz.cbc.driver/same-constant?)
+            rechecks? (adapter 'hive-ansatz.cbc.driver/rechecks?)
+            refs (adapter 'hive-ansatz.cbc.driver/refs)
+            read-decls (adapter 'hive-ansatz.ports/read-decls)
+            import! (adapter 'hive-ansatz.persistence/import!)
+            run (run-all!)
+            path (.getPath (io/resource "hive_ansatz/cbc/rules_soundness.cbor"))
             env (live-env)
             codec (codec-fn)
-            persistence (adapter 'hive-ansatz.persistence/import!)
-            report (persistence env env codec path)
-            proved (into #{} (keep (fn [[n ok?]] (when ok? (symbol n))) (:results report)))]
-        (testing "every theorem in the artifact re-verifies in a fresh environment"
-          (is (empty? (remove proved (vals (rules/theorem-names))))
-              (pr-str (remove proved (vals (rules/theorem-names))))))
-        (testing "and no theorem was smuggled in beyond the eight rules"
-          (is (= (set (vals (rules/theorem-names)))
-                 (set (filter proved (map (comp symbol name) (keys (:results report))))))))
-        (testing "the artifact is self-contained: no constant is missing"
-          (is (nil? (:missing report)) (pr-str (:missing report))))
-        (testing "only the kernel's own derived helper is short of re-verification"
-          (is (< (count (remove val (:results report))) 2)
-              (pr-str (remove val (:results report)))))))))
+            decls (:decls (read-decls codec path))
+            by-name (into {} (map (fn [d] [(str (.name d)) d])) decls)
+            eight (set (map str (vals (rules/theorem-names))))
+            theorem? (fn [d] (= 2 (int (.tag d))))
+            proved (into #{} (comp (filter theorem?) (map #(str (.name %)))) decls)]
+        (testing "the development replays from source and the kernel accepts every form"
+          (is (:ok? run) (pr-str (remove :ok? (:forms run)))))
+        (testing "the certificate holds exactly the development constants the eight theorems depend on"
+          (let [expected (development-closure (:added run))]
+            (is (= expected (set (keys by-name)))
+                (pr-str {:missing (sort (remove (set (keys by-name)) expected))
+                         :extra (sort (remove expected (keys by-name)))}))))
+        (testing "the eight theorem types in the certificate are the live ones"
+          (doseq [n eight]
+            (is (some? (by-name n)) n)
+            (is (= (some-> (lookup n) .type) (some-> (by-name n) .type)) n)))
+        (testing "every certificate constant equals the kernel-checked source constant"
+          (doseq [[n d] by-name]
+            (is (same-constant? (lookup n) d) n)))
+        (testing "every certificate constant with a value re-checks in the kernel"
+          (doseq [[n d] by-name :when (some? (.value d))]
+            (is (rechecks? d) n)))
+        (testing "importing the certificate re-verifies every theorem in it, none missing"
+          (let [report (import! env env codec path)]
+            (is (nil? (:missing report)) (pr-str (:missing report)))
+            (is (= proved (set (keys (:results report)))))
+            (is (empty? (remove val (:results report)))
+                (pr-str (remove val (:results report))))))
+        (testing "no axiom: none in the certificate, none reachable from the eight theorems"
+          (is (not-any? #(zero? (int (.tag %))) decls))
+          (is (empty? (axioms-in (closure eight)))
+              (pr-str (axioms-in (closure eight)))))
+        (testing "no theorem smuggled: every proved name is a rule theorem, a used helper or kernel-generated"
+          (let [helpers (set (map str soundness/helper-names))
+                generated (generated-theorem-names)]
+            (is (every? proved eight) (pr-str (remove proved eight)))
+            (is (empty? (remove (into (into eight helpers) generated) proved))
+                (pr-str (sort (remove (into (into eight helpers) generated) proved))))
+            (doseq [h helpers]
+              (is (some (fn [[n d]] (and (not= n h) (theorem? d) (contains? (set (refs d)) h)))
+                        by-name)
+                  (str h " is used by no proof in the certificate")))))))))
