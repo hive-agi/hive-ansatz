@@ -214,3 +214,38 @@
               (is (some (fn [[n d]] (and (not= n h) (theorem? d) (contains? (set (refs d)) h)))
                         by-name)
                   (str h " is used by no proof in the certificate")))))))))
+
+(defn- a-sorry-theorem
+  "A theorem whose proof is `(sorry)`: the kernel accepts it and its
+   dependency closure holds `sorryAx`."
+  []
+  '(a/theorem hs-sorry [P (arrow (arrow Nat Nat) Prop)]
+     (forall [s (arrow Nat Nat)] (P s))
+     (sorry)))
+
+(deftest ^:kernel certify-refuses-a-sorry-proof
+  (let [certify! (adapter 'hive-ansatz.cbc.certificate/certify!)
+        live-ports (adapter 'hive-ansatz.cbc.certificate/live-ports)
+        run-all! (adapter 'hive-ansatz.cbc.driver/run-all!)
+        available? (and certify! live-ports run-all!)]
+    (if-not available?
+      (println "SKIP: the ansatz kernel is not on the classpath; the sorry refusal was not checked")
+      (let [file (io/file "target" "n1-sorry.cbor")
+            sorry (a-sorry-theorem)]
+        (io/delete-file file true)
+        (testing "run-all! does not report ok, and names the theorem and its axiom"
+          (let [run (run-all! [sorry])]
+            (is (not (:ok? run)) "a sorry theorem leaves the run not ok")
+            (is (= #{"sorryAx"} (get (:axioms run) "hs-sorry")) (pr-str (:axioms run)))))
+        (testing "certify! refuses the sorry proof, naming the theorem and its axiom"
+          (is (some? (certify! (live-ports) (.getPath file)))
+              "the honest development certifies")
+          (let [bytes (java.nio.file.Files/readAllBytes (.toPath file))
+                ex (try (certify! (live-ports) (.getPath file) [sorry]) nil
+                        (catch clojure.lang.ExceptionInfo e e))]
+            (is (instance? clojure.lang.ExceptionInfo ex) (pr-str ex))
+            (is (str/includes? (pr-str (ex-data ex)) "hs-sorry"))
+            (is (str/includes? (pr-str (ex-data ex)) "sorryAx"))
+            (testing "and leaves the certificate bytes unchanged"
+              (is (java.util.Arrays/equals
+                   bytes (java.nio.file.Files/readAllBytes (.toPath file)))))))))))

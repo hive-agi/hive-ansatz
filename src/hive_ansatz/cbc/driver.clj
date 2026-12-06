@@ -29,24 +29,50 @@
   []
   (into #{} (map #(str (.name ^ConstantInfo %))) (.allConstants (a/env))))
 
-(defn run-all!
-  "Boot the kernel, then replay the development in the lifted namespace.
-   Returns `{:ok? bool :forms [{:label :ok? :message?}] :added #{name}}`,
-   `:added` being the constants the run admitted."
+(defn- reset-env!
+  "Clear the kernel environment when the development is already replayed, so
+   a run starts from a fresh boot."
   []
-  (binding [a/*verbose* false] (a/load-init!))
-  (let [n (create-ns (symbol lifted-ns))
-        before (env-names)]
-    (binding [*ns* n] (refer 'clojure.core) (alias 'a 'ansatz.core))
-    (let [forms (concat
-                 (map-indexed (fn [i f] [(keyword (str "sem" i)) f]) soundness/semantics-forms)
-                 (map (fn [f] [(keyword (str "lemma-" (second f))) f]) soundness/lemma-forms)
-                 (for [r rules/rule-ids]
-                   [(keyword (str "theorem-" (name r))) (soundness/theorem-form r)]))
-          results (mapv (fn [[label f]] (assoc (attempt n f) :label label)) forms)]
-      {:ok? (every? :ok? results)
-       :forms results
-       :added (set/difference (env-names) before)})))
+  (when (and (some? @a/ansatz-env) (contains? (env-names) "Stmt"))
+    (reset! a/ansatz-env nil)))
+
+(declare dependency-closure theorem-names axioms-in)
+
+(defn run-all!
+  "Boot the kernel, then replay the development and `extra-forms` in the
+   lifted namespace. Returns
+   `{:ok? bool :forms [{:label :ok? :message?}] :added #{name} :axioms {theorem #{axiom}}}`,
+   `:added` being the constants the run admitted and `:axioms` the axioms a
+   theorem's dependency closure holds. `:ok?` is false when a form failed or
+   `:axioms` is not empty."
+  ([] (run-all! []))
+  ([extra-forms]
+   (reset-env!)
+   (binding [a/*verbose* false] (a/load-init!))
+   (let [n (create-ns (symbol lifted-ns))
+         before (env-names)]
+     (binding [*ns* n] (refer 'clojure.core) (alias 'a 'ansatz.core))
+     (let [forms (concat
+                  (map-indexed (fn [i f] [(keyword (str "sem" i)) f]) soundness/semantics-forms)
+                  (map (fn [f] [(keyword (str "lemma-" (second f))) f]) soundness/lemma-forms)
+                  (for [r rules/rule-ids]
+                    [(keyword (str "theorem-" (name r))) (soundness/theorem-form r)])
+                  (map-indexed (fn [i f] [(keyword (str "extra" i)) f]) extra-forms))
+           results (mapv (fn [[label f]] (assoc (attempt n f) :label label)) forms)
+           theorems (into (theorem-names)
+                          (keep (fn [f]
+                                  (when (and (seq? f) (= 'a/theorem (first f)))
+                                    (str (second f))))
+                                extra-forms))
+           axioms (into {}
+                        (for [t theorems
+                              :let [ax (axioms-in (dependency-closure [t]))]
+                              :when (seq ax)]
+                          [t ax]))]
+       {:ok? (and (every? :ok? results) (empty? axioms))
+        :forms results
+        :added (set/difference (env-names) before)
+        :axioms axioms}))))
 
 (defn lookup
   "The live constant named `n`, or nil."
