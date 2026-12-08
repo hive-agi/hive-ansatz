@@ -282,6 +282,28 @@
   []
   (mapv theorem-form rules/rule-ids))
 
+(def parameter-types
+  "Binder types that name a parameter of a statement, not a hypothesis:
+   predicates, expressions, effects, statements, variables."
+  #{'Nat 'Stmt
+    '(arrow Nat Prop)
+    '(arrow (arrow Nat Nat) Prop)
+    '(arrow (arrow Nat Nat) Nat)
+    '(arrow (arrow Nat Nat) (arrow Nat Nat))})
+
+(defn hypotheses
+  "The hypothesis types the theorem for `rule` quantifies in `statements`
+   (default `statements`), as a multiset of printed forms: every binder
+   whose type is not in `parameter-types`."
+  ([rule] (hypotheses statements rule))
+  ([statements rule]
+   (->> (:paramv (get statements rule))
+        (partition 2)
+        (map second)
+        (remove parameter-types)
+        (map pr-str)
+        frequencies)))
+
 (defn declared
   "The inductives and definitions `semantics-forms` declares:
    `{:inductives {name [[ctor field-count] ...]} :definitions [name ...]}`."

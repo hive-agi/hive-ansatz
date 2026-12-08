@@ -85,26 +85,11 @@
       (is (= (:conclusion (rules/rule r)) (:prop (get soundness/statements r)))
           (name r)))))
 
-(def ^:private data-types
-  "Binder types that name a parameter of the statement, not a hypothesis:
-   predicates, expressions, effects, statements, variables."
-  #{'Nat 'Stmt
-    '(arrow Nat Prop)
-    '(arrow (arrow Nat Nat) Prop)
-    '(arrow (arrow Nat Nat) Nat)
-    '(arrow (arrow Nat Nat) (arrow Nat Nat))})
-
 (defn- theorem-hypotheses
   "The hypothesis types the theorem for `rule` quantifies, as a multiset of
-   printed forms: every binder whose type is not a parameter type."
-  ([rule] (theorem-hypotheses soundness/statements rule))
-  ([statements rule]
-   (->> (:paramv (get statements rule))
-        (partition 2)
-        (map second)
-        (remove data-types)
-        (map pr-str)
-        frequencies)))
+   printed forms."
+  ([rule] (soundness/hypotheses rule))
+  ([statements rule] (soundness/hypotheses statements rule)))
 
 (defn- table-premises
   "The premise forms the rule table lists for `rule`, as a multiset."
