@@ -48,8 +48,20 @@
   (testing "the loop's :bound is the one abstracted premise, as the rule table says"
     (is (= {:abstracted :bound} (get-in ls/premise-map [:loop :bound])))
     (is (= #{:bound} (set (keys (:abstracted (rules/rule :loop)))))))
-  (testing "the call's contract is the one premise hive-domain has no row for"
-    (is (= {:call #{:contract}} (update-vals ls/kernel-only (comp set keys))))))
+  (testing "the call's contract and the frame of assign and call are the premises hive-domain has no row for"
+    (is (= {:assign #{:frame} :call #{:contract :frame}}
+           (update-vals ls/kernel-only (comp set keys)))))
+  (testing "the frame premises are kernel-only, not mapped from a hive-domain row"
+    (is (not-any? #(= :frame %) (mapcat vals (vals ls/premise-map))))
+    (is (not-any? #(= :frame (:premise %)) (mapcat val (:snapshot/table snapshot))))))
+
+(deftest a-dropped-frame-declaration-is-caught
+  (let [hyps (ls/theorem-hypotheses)
+        with (fn [path v] (kinds (ls/problems snapshot hyps (assoc-in ls/mapping path v))))]
+    (testing "the assign frame no longer declared kernel-only"
+      (is (contains? (with [:kernel-only :assign] {}) :kernel-premise-unaccounted)))
+    (testing "the call frame no longer declared kernel-only"
+      (is (contains? (with [:kernel-only :call] {:contract "x"}) :kernel-premise-unaccounted)))))
 
 (deftest drifts-are-caught
   (doseq [[label snap expected]
