@@ -12,7 +12,8 @@
    here: a premise id of the table, or `{:abstracted id}` when the kernel
    model discharges it without a hypothesis (the rule's `:abstracted`).
    `kernel-only` lists the premises of the table hive-domain states no row
-   for, and `domain-only-rules` the hive-domain tags that have no rule here.
+   for (the call's contract; the `:frame` of assign and call, which
+   hive-domain enforces as an `:outside-frame` refusal instead), and `domain-only-rules` the hive-domain tags that have no rule here.
    `problems` answers every way the three disagree; empty is the lockstep.
    Nothing here requires ansatz."
   (:require [clojure.edn :as edn]
@@ -49,7 +50,9 @@
 (def kernel-only
   "Rule id -> premise ids of this table hive-domain states no row for, each
    with what stands for it on the hive-domain side."
-  {:call {:contract "the op's contract (pre implies post after its effect), which hive-domain takes from the call's contracts map, not from a premise row"}})
+  {:assign {:frame "the assigned variable is in the frame: hive-domain states no premise row for it but refuses the assignment (:outside-frame, frame-refusals in hive-domain.examples.refine); the kernel frame fr : Nat -> Prop is a predicate, of which hive-domain's finite keyword set is one (membership)"}
+   :call {:contract "the op's contract (pre implies post after its effect), which hive-domain takes from the call's contracts map, not from a premise row"
+          :frame "the op's effect changes no variable outside the frame: hive-domain states no premise row for it but refuses a call whose effect writes outside the frame (:outside-frame, frame-refusals in hive-domain.examples.refine); hive-domain's finite keyword set is one frame predicate (membership)"}})
 
 ;; ---------------------------------------------------------------- hashing
 
