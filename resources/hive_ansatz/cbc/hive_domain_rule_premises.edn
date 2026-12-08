@@ -1,0 +1,38 @@
+{:snapshot/of hive-domain.examples.refine/rule-premises
+ :snapshot/sha256 "2fa561b8cdd297f924f895d18084fec3bce10450652e7800998fdbd882b7f8a0"
+ :snapshot/table
+ {:hole []
+
+  :skip
+  [{:premise :skip :relation :implies :antecedent #{:P} :consequent #{:Q}}]
+
+  :assign
+  [{:premise :assign :relation :implies :antecedent #{:P} :consequent #{:Q}}]
+
+  :seq
+  [{:premise :sub-1 :position 1 :relation :sub :antecedent #{:P} :consequent #{:M}}
+   {:premise :sub-2 :position 3 :relation :sub :antecedent #{:M} :consequent #{:Q}}]
+
+  :case
+  [{:premise :coverage :relation :implies :antecedent #{:P} :consequent #{:guard-disjunction}}
+   {:premise :branch-1 :position 1 :relation :sub :antecedent #{:P :G} :consequent #{:Q}}
+   {:premise :branch-2 :position 2 :relation :sub :antecedent #{:P :G} :consequent #{:Q}}]
+
+  :loop
+  [{:premise :init :relation :implies :antecedent #{:P} :consequent #{:I}}
+   {:premise :exit :relation :implies :antecedent #{:I :not-G} :consequent #{:Q}}
+   {:premise :bound :relation :implies :antecedent #{:I :G} :consequent #{:variant-non-negative}}
+   {:premise :inv :position :inv :relation :sub :antecedent #{:I :G} :consequent #{:I}}
+   {:premise :dec :position :dec :relation :sub :antecedent #{:I :G :V-equals-v0} :consequent #{:variant-below-v0}}]
+
+  :call
+  [{:premise :pre :relation :implies :antecedent #{:P} :consequent #{:op-pre}}
+   {:premise :post :relation :implies :antecedent #{:P :op-post} :note "P on the OLD state, before the call" :consequent #{:Q}}]
+
+  :weaken
+  [{:premise :weaken :relation :implies :antecedent #{:P} :consequent #{:P'}}
+   {:premise :sub :position 2 :relation :sub :antecedent #{:P'} :consequent #{:Q}}]
+
+  :strengthen
+  [{:premise :strengthen :relation :implies :antecedent #{:Q'} :consequent #{:Q}}
+   {:premise :sub :position 2 :relation :sub :antecedent #{:P} :consequent #{:Q'}}]}}

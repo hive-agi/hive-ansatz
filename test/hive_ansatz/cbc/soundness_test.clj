@@ -31,11 +31,11 @@
 (deftest every-rule-owes-its-own-premises
   (testing "each rule carries the premises CbC states for it"
     (is (= [:skip] (rules/premise-ids :skip)))
-    (is (= [:assign] (rules/premise-ids :assign)))
+    (is (= [:assign :frame] (rules/premise-ids :assign)))
     (is (= [:sub-1 :sub-2] (rules/premise-ids :seq)))
     (is (= [:coverage :branch-1 :branch-2] (rules/premise-ids :case)))
     (is (= [:init :exit :inv :dec] (rules/premise-ids :loop)))
-    (is (= [:pre :contract :post] (rules/premise-ids :call)))
+    (is (= [:pre :contract :post :frame] (rules/premise-ids :call)))
     (is (= [:weaken :sub] (rules/premise-ids :weaken)))
     (is (= [:sub :strengthen] (rules/premise-ids :strengthen)))))
 
@@ -46,12 +46,29 @@
     (is (= #{:bound} (set (keys (:abstracted (rules/rule :loop))))))
     (is (every? #(nil? (:abstracted (rules/rule %))) (remove #{:loop} rules/rule-ids)))))
 
-(deftest the-table-claims-no-frame
-  (testing "no rule carries a frame premise or a frame field"
-    (is (not-any? #(= :frame (:id %)) (mapcat :premises (vals rules/rules))))
-    (is (not-any? #(contains? % :frame) (vals rules/rules)))
-    (is (not (str/includes? (pr-str (map :kernel (mapcat :premises (vals rules/rules))))
-                            "fr ")))))
+(deftest the-table-claims-the-frame
+  (testing "assign and call carry a frame premise, and no other rule does"
+    (is (= #{:assign :call}
+           (set (keep (fn [p] (when (= :frame (:id p)) (:rule p)))
+                      (mapcat :premises (vals rules/rules)))))))
+  (testing "the frame premises are the hypotheses the kernel quantifies"
+    (is (= '(fr x) (:kernel (first (filter #(= :frame (:id %)) (:premises (rules/rule :assign)))))))
+    (is (= '(forall [s (arrow Nat Nat)]
+              (forall [y Nat] (arrow (Not (fr y)) (= Nat (eff s y) (s y)))))
+           (:kernel (first (filter #(= :frame (:id %)) (:premises (rules/rule :call))))))))
+  (testing "every conclusion and every sub-triple carries the frame fr"
+    (doseq [r rules/rule-ids]
+      (is (= 'fr (nth (:conclusion (rules/rule r)) 2)) (name r)))
+    (doseq [p (mapcat :premises (vals rules/rules))
+            :let [k (:kernel p)
+                  v (if (= 'forall (first k)) (last k) k)]
+            :when (= 'Valid (first v))]
+      (is (= 'fr (nth v 2)) (pr-str (:rule p) (:id p)))))
+  (testing "every theorem quantifies the frame as a predicate over variables"
+    (doseq [r rules/rule-ids]
+      (is (some #{['fr '(arrow Nat Prop)]}
+                (partition 2 (:paramv (get soundness/statements r))))
+          (name r)))))
 
 (deftest the-table-is-well-formed
   (is (true? (rules/well-formed?)))
@@ -85,26 +102,11 @@
       (is (= (:conclusion (rules/rule r)) (:prop (get soundness/statements r)))
           (name r)))))
 
-(def ^:private data-types
-  "Binder types that name a parameter of the statement, not a hypothesis:
-   predicates, expressions, effects, statements, variables."
-  #{'Nat 'Stmt
-    '(arrow Nat Prop)
-    '(arrow (arrow Nat Nat) Prop)
-    '(arrow (arrow Nat Nat) Nat)
-    '(arrow (arrow Nat Nat) (arrow Nat Nat))})
-
 (defn- theorem-hypotheses
   "The hypothesis types the theorem for `rule` quantifies, as a multiset of
-   printed forms: every binder whose type is not a parameter type."
-  ([rule] (theorem-hypotheses soundness/statements rule))
-  ([statements rule]
-   (->> (:paramv (get statements rule))
-        (partition 2)
-        (map second)
-        (remove data-types)
-        (map pr-str)
-        frequencies)))
+   printed forms."
+  ([rule] (soundness/hypotheses rule))
+  ([statements rule] (soundness/hypotheses statements rule)))
 
 (defn- table-premises
   "The premise forms the rule table lists for `rule`, as a multiset."
@@ -249,3 +251,21 @@
             (testing "and leaves the certificate bytes unchanged"
               (is (java.util.Arrays/equals
                    bytes (java.nio.file.Files/readAllBytes (.toPath file)))))))))))
+
+(deftest ^:kernel the-frame-conjunct-bites
+  (let [run-all! (adapter 'hive-ansatz.cbc.driver/run-all!)]
+    (if-not run-all!
+      (println "SKIP: the ansatz kernel is not on the classpath; the frame was not checked")
+      (testing "under the empty frame, x := 1 is provably not Valid: the frame is not vacuous"
+        (let [run (run-all!
+                   ['(a/theorem hs-cbc-frame-bites []
+                       (Not (Valid (Stmt.sassign 0 (fn [s :- (arrow Nat Nat)] 1))
+                                   (fn [y :- Nat] False)
+                                   (fn [s :- (arrow Nat Nat)] True)
+                                   (fn [s :- (arrow Nat Nat)] True)))
+                       (intro hv)
+                       (rcases (hv (fn [y :- Nat] 0) True.intro) [t [e [q k]]])
+                       (cases e)
+                       (have h10 (= Nat 1 0)) (exact (k 0 (fn [hf :- False] hf)))
+                       (exact (Nat.noConfusion h10)))])]
+          (is (:ok? run) (pr-str (remove :ok? (:forms run)))))))))
