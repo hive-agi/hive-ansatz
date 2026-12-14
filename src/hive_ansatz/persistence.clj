@@ -80,8 +80,10 @@
    re-import adds nothing. An env without IStaging is never written to.
    A decl whose prover name is not the name its printed string parses to is
    refused (:name-not-canonical) and the whole snapshot with it: every key of
-   the report is that printed string. Residency (:skipped) is asked of the
-   decl itself (`ports/IDeclResidency`) when the env offers it.
+   the report is that printed string. A decl in the env's reserved verify
+   probe namespace is refused (:reserved-name), the whole snapshot with it,
+   so no snapshot can squat the name verification runs under. Residency
+   (:skipped) is asked of the decl itself (`ports/IDeclResidency`) when the env offers it.
    A theorem the kernel admitted but `ports/verify` answers false for is
    refused :not-verified. Whenever `:installed` is false, `:refused` names a
    reason, and `:added` and `:skipped` are both empty.

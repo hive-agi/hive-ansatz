@@ -83,15 +83,44 @@
    (mkStr Foo \"1\") prints \"Foo.1\" but is not (mkNum Foo 1): every
    string-keyed view (reports, present?, export) would name another constant.
    A printed name that does not parse back (a digit-only component too big
-   for a Long makes from-string throw) is not canonical: false, never a throw."
+   for a Long makes from-string throw) is not canonical: false, never a throw.
+   Printing `n` happens inside the guard too, so nil, a Name with a nil
+   component, or anything whose printing throws, reads false."
   [n]
-  (try (= n (nm/from-string (str n)))
+  (try (let [s (str n)]
+         (= n (nm/from-string s)))
        (catch Throwable _ false)))
 
-(def ^:private verify-probe-name
-  "The fresh name a theorem is re-checked under by `kernel-verifies?`. An env
-   that already holds it makes the check throw, so verification reads false."
+(def ^:private probe-root
+  "The reserved probe namespace. `kernel-verifies?` re-checks a theorem under
+   a fresh Name below it, and `admit` refuses any snapshot decl at or below it
+   (:reserved-name), so no import can squat the name a check runs under."
   (delay (nm/from-string "_hive_ansatz_verify_probe_")))
+
+(defn reserved-name?
+  "True when the kernel Name `n` is the probe root or lies below it.
+   Fail-closed: a Name that cannot be walked reads reserved."
+  [n]
+  (try (loop [^ansatz.kernel.Name m n]
+         (cond (nil? m) false
+               (= m @probe-root) true
+               (.isAnonymous m) false
+               :else (recur (.prefix m))))
+       (catch Throwable _ true)))
+
+(defn fresh-probe-name
+  "A Name below the reserved probe root, distinct on every call (gensym)."
+  []
+  (nm/mk-str @probe-root (str (gensym "p"))))
+
+(def ^:private probe-attempts 3)
+
+(defn- absent-probe-name
+  "A fresh probe Name that `env` does not hold, confirmed by lookup in that
+   env, or nil when every attempt was held (the caller then fails closed)."
+  [^Env env]
+  (some #(when (nil? (env/lookup env %)) %)
+        (repeatedly probe-attempts #(fresh-probe-name))))
 
 (defn kernel-verifies?
   "True only when the kernel admits `decl`'s value as a proof of its type
@@ -103,15 +132,27 @@
    value citing the decl's own name (the kernel never admits a theorem that
    cites itself; in an env holding the decl the citation would resolve to
    it), a level param the decl does not declare, or any kernel refusal reads
-   false."
+   false.
+
+   The check runs under a probe Name chosen fresh per call below the
+   reserved probe root and confirmed absent by lookup in `env` (retried a
+   few times; false when every candidate is held), so no decl an env holds
+   can make an honest theorem read false. `admit` refuses snapshot decls in
+   that namespace (:reserved-name).
+
+   It does NOT check cycles by itself: in an env where decls were planted
+   unchecked (def D := T, thm T := D) it can read true. It relies on
+   `admit`'s readiness ordering (a unit reaches the kernel only when every
+   constant it cites is already held), and ports/add-decl! has no callers."
   [^Env env ^ConstantInfo decl]
   (boolean
    (and (some? (.type decl)) (some? (.value decl))
         (not (contains? (decl-refs decl) (.name decl)))
-        (try (env/check-constant env (env/mk-thm @verify-probe-name (vec (.levelParams decl))
-                                                 (.type decl) (.value decl)))
-             true
-             (catch Throwable _ false)))))
+        (when-let [probe (absent-probe-name env)]
+          (try (env/check-constant env (env/mk-thm probe (vec (.levelParams decl))
+                                                   (.type decl) (.value decl)))
+               true
+               (catch Throwable _ false))))))
 
 (defn- rule-key [^ConstantInfo$RecursorRule r]
   [(.ctor r) (.nfields r) (.rhs r)])
@@ -191,19 +232,26 @@
    printed string parses to (`canonical-name?`) refuses the whole snapshot
    as :name-not-canonical: reports, `present?` and export key by that string,
    so such a decl would be reported, skipped or attested under another
-   constant's name. Identity, readiness and units below key by Name objects."
+   constant's name. Next, a decl at or below the reserved probe root
+   (`reserved-name?`) refuses the whole snapshot as :reserved-name: that is
+   the namespace `kernel-verifies?` checks theorems under. Identity,
+   readiness and units below key by Name objects."
   [^Env base decls]
   (let [name-of #(str (.name ^ConstantInfo %))
         resident #(env/lookup base (.name ^ConstantInfo %))
         uncanonical (into {} (for [d decls
                                    :when (not (canonical-name? (.name ^ConstantInfo d)))]
                                [(name-of d) :name-not-canonical]))
+        reserved (into {} (for [d decls
+                                :when (reserved-name? (.name ^ConstantInfo d))]
+                            [(name-of d) :reserved-name]))
         squatted (into {} (for [d decls
                                 :let [r (resident d)]
                                 :when (and r (not (same-decl? r d)))]
                             [(name-of d) :resident-differs]))]
     (cond
       (seq uncanonical) {:env base :refused uncanonical}
+      (seq reserved) {:env base :refused reserved}
       (seq squatted) {:env base :refused squatted}
       :else
       (let [units (remove #(every? resident %) (admission-units decls))

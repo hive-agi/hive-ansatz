@@ -206,44 +206,51 @@
 (defn- cold-kernel-ports
   "Ports over an isolated kernel Env holding everything the live env holds
    except `drop-names`: what a JVM that never defined them would have.
-   Staging and admission are the adapter's own (`admit`, `ScratchEnv`)."
-  [drop-names codec]
-  (let [all (kernel 'ansatz.kernel.env/all-constants)
-        add (kernel 'ansatz.kernel.env/add-constant)
-        lookup (kernel 'ansatz.kernel.env/lookup)
-        from (kernel 'ansatz.kernel.name/from-string)
-        admit (kernel 'hive-ansatz.adapters.ansatz/admit)
-        ->scratch (kernel 'hive-ansatz.adapters.ansatz/->ScratchEnv)
-        live ((kernel 'hive-ansatz.adapters.ansatz/live-env))
-        fresh ((kernel 'ansatz.kernel.env/enable-quot)
-               (reduce (fn [e ci] (if (contains? drop-names (str (.name ci))) e (add e ci)))
-                       ((kernel 'ansatz.kernel.env/empty-env))
-                       (all ((kernel 'ansatz.core/env)))))
-        state (atom fresh)]
-    {:state state
-     :ports (reify
-              ports/IProofEnv
-              (overlay [_] [])
-              (present? [_ n] (some? (lookup @state (from n))))
-              (add-decl! [_ _] (throw (ex-info "cold ports are written only through commit!" {})))
-              (verify [_ d] (ports/verify (->scratch (atom @state) @state) d))
-              ports/IStaging
-              (stage [_] (->scratch (atom @state) @state))
-              (admit! [_ s decls]
-                (let [{:keys [env refused]} (admit @(:state s) decls)]
-                  (when (empty? refused) (reset! (:state s) env))
-                  refused))
-              (commit! [_ s] (compare-and-set! state (:base s) @(:state s)))
-              ports/IDeclResidency
-              (resident? [_ d] (some? (lookup @state (.name d))))
-              ports/IDeclInfo
-              (decl-name [_ d] (ports/decl-name live d))
-              (theorem? [_ d] (ports/theorem? live d))
-              ports/IDeclRefs
-              (refs [_ d] (ports/refs live d))
-              ports/IDeclCodec
-              (write-decls! [_ path ds] (ports/write-decls! codec path ds))
-              (read-decls [_ path] (ports/read-decls codec path)))}))
+   Staging and admission are the adapter's own (`admit`, `ScratchEnv`).
+   `plants` are added UNCHECKED, as a private env could hold anything."
+  ([drop-names codec] (cold-kernel-ports drop-names codec []))
+  ([drop-names codec plants]
+   (let [all (kernel 'ansatz.kernel.env/all-constants)
+         add (kernel 'ansatz.kernel.env/add-constant)
+         lookup (kernel 'ansatz.kernel.env/lookup)
+         from (kernel 'ansatz.kernel.name/from-string)
+         admit (kernel 'hive-ansatz.adapters.ansatz/admit)
+         ->scratch (kernel 'hive-ansatz.adapters.ansatz/->ScratchEnv)
+         live ((kernel 'hive-ansatz.adapters.ansatz/live-env))
+         fresh ((kernel 'ansatz.kernel.env/enable-quot)
+                (reduce add
+                        (reduce (fn [e ci] (if (contains? (into (set drop-names) (map #(str (.name %))) plants)
+                                                          (str (.name ci)))
+                                             e
+                                             (add e ci)))
+                                ((kernel 'ansatz.kernel.env/empty-env))
+                                (all ((kernel 'ansatz.core/env))))
+                        plants))
+         state (atom fresh)]
+     {:state state
+      :ports (reify
+               ports/IProofEnv
+               (overlay [_] [])
+               (present? [_ n] (some? (lookup @state (from n))))
+               (add-decl! [_ _] (throw (ex-info "cold ports are written only through commit!" {})))
+               (verify [_ d] (ports/verify (->scratch (atom @state) @state) d))
+               ports/IStaging
+               (stage [_] (->scratch (atom @state) @state))
+               (admit! [_ s decls]
+                 (let [{:keys [env refused]} (admit @(:state s) decls)]
+                   (when (empty? refused) (reset! (:state s) env))
+                   refused))
+               (commit! [_ s] (compare-and-set! state (:base s) @(:state s)))
+               ports/IDeclResidency
+               (resident? [_ d] (some? (lookup @state (.name d))))
+               ports/IDeclInfo
+               (decl-name [_ d] (ports/decl-name live d))
+               (theorem? [_ d] (ports/theorem? live d))
+               ports/IDeclRefs
+               (refs [_ d] (ports/refs live d))
+               ports/IDeclCodec
+               (write-decls! [_ path ds] (ports/write-decls! codec path ds))
+               (read-decls [_ path] (ports/read-decls codec path)))})))
 
 (deftest ^:kernel a-recursive-inductive-round-trips-into-a-cold-env
   ;; X.brecOn.eq of every recursive inductive is universe-polymorphic. A
@@ -493,6 +500,30 @@
         (is (every? false? (vals (:results r))))
         (is (identical? before @live) "delta 0")))))
 
+(deftest ^:kernel canonical-name-answers-false-for-a-name-whose-string-is-nil
+  ;; (mkStr foo nil) cannot be built through Name/mkStr (it hashes the
+  ;; string), but a Name is a plain Java object: one built around that guard
+  ;; must read false, never throw.
+  (let [canonical? (kernel 'hive-ansatz.adapters.ansatz/canonical-name?)
+        from (kernel 'ansatz.kernel.name/from-string)]
+    (if-not (and canonical? from)
+      (println "SKIP: the ansatz kernel is not on the classpath; nil-component names were not measured")
+      (let [name-class (Class/forName "ansatz.kernel.Name")
+            ctor (doto (.getDeclaredConstructor name-class
+                                                (into-array Class [Byte/TYPE Integer/TYPE name-class String Long/TYPE]))
+                   (.setAccessible true))
+            raw (fn [tag prefix s] (.newInstance ctor (object-array [(byte tag) (int 0) prefix s (long 0)])))
+            str-tag (.getByte (.getField name-class "STR") nil)
+            foo (from "foo")]
+        (doseq [[label n] [["(mkStr foo nil)" (raw str-tag foo nil)]
+                           ["nil prefix" (raw str-tag nil "x")]
+                           ["nil prefix and string" (raw str-tag nil nil)]]]
+          (is (false? (try (canonical? n) (catch Throwable t [:threw (str t)]))) label))
+        (is (false? (try (canonical? nil) (catch Throwable t [:threw (str t)]))) "nil")
+        (is (false? (try (canonical? (reify Object (toString [_] (throw (NullPointerException. "no string")))))
+                         (catch Throwable t [:threw (str t)])))
+            "a name whose printing throws reads false: (str n) is inside the try")))))
+
 (deftest ^:kernel refs-of-a-projection-name-its-structure
   (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)]
     (if-not live-env
@@ -512,3 +543,135 @@
             refs (set (ports/refs env d))]
         (is (contains? refs st) (pr-str refs))
         (is (contains? refs (str st ".mk")) (pr-str refs))))))
+
+;; ============================================================================
+;; Kernel: the verify probe cannot be squatted
+;; ============================================================================
+
+(def ^:private old-probe "_hive_ansatz_verify_probe_")
+
+(deftest ^:kernel a-snapshot-may-not-ship-a-name-in-the-probe-namespace
+  ;; kernel-verifies? re-checks a theorem under a probe name. A snapshot that
+  ;; installs a decl there must not turn every later theorem import into a
+  ;; false :not-verified (and export! would spread it): it is refused
+  ;; :reserved-name, delta 0, and honest imports keep installing.
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; the reserved probe name was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            live @(kernel 'ansatz.core/ansatz-env)
+            from (kernel 'ansatz.kernel.name/from-string)
+            const (kernel 'ansatz.kernel.expr/const')
+            sort' (kernel 'ansatz.kernel.expr/sort')
+            zero @(kernel 'ansatz.kernel.level/zero)
+            mk-def (kernel 'ansatz.kernel.env/mk-def)
+            mk-thm (kernel 'ansatz.kernel.env/mk-thm)
+            lookup (kernel 'ansatz.kernel.env/lookup)
+            c #(const (from %) [])
+            sfx (System/nanoTime)
+            dir (str (Files/createTempDirectory "import-probe" (make-array FileAttribute 0)))
+            write! (fn [file decls]
+                     (let [path (str dir "/" file ".cbor")]
+                       (ports/write-decls! codec path decls)
+                       path))
+            import! #(persistence/import! env env codec %)
+            probe-def (mk-def (from old-probe) [] (sort' zero) (c "True") :hints {:regular 1})
+            honest #(mk-thm (from (str "rvHonest" sfx %)) [] (c "True") (c "True.intro"))
+            refused-reserved (fn [r before names]
+                               (is (false? (:installed r)) (pr-str r))
+                               (is (false? (:all-verified r)) (pr-str r))
+                               (is (= [] (:added r)) (pr-str r))
+                               (is (= [] (:skipped r)) (pr-str r))
+                               (is (every? false? (vals (:results r))) (pr-str r))
+                               (doseq [nm names]
+                                 (is (= :reserved-name (get-in r [:refused nm])) (pr-str r)))
+                               (is (identical? before @live) "delta 0"))]
+        (testing "the old fixed probe name alone is refused :reserved-name"
+          (let [before @live]
+            (refused-reserved (import! (write! "probe" [probe-def])) before [old-probe])
+            (when (nil? (lookup before (from old-probe)))
+              (is (nil? (lookup @live (from old-probe))) "the probe name stays absent"))))
+        (testing "beside an honest theorem it is refused too, and names the true reason"
+          (let [before @live]
+            (refused-reserved (import! (write! "probe-mixed" [probe-def (honest "a")])) before [old-probe])))
+        (testing "a deeper name in the probe namespace is refused"
+          (let [n (str old-probe ".x" sfx)
+                before @live]
+            (refused-reserved (import! (write! "probe-deep" [(mk-thm (from n) [] (c "True") (c "True.intro"))]))
+                              before [n])))
+        (testing "after every attempt an honest theorem still installs and verifies"
+          (let [h (honest "b")
+                r (import! (write! "honest" [h]))]
+            (is (true? (:installed r)) (pr-str r))
+            (is (true? (:all-verified r)) (pr-str r))
+            (is (true? (get-in r [:results (str "rvHonest" sfx "b")])) (pr-str r))))))))
+
+(deftest ^:kernel an-env-holding-probe-namespace-names-still-verifies
+  ;; A private env may hold anything (ports/add-decl! is unchecked). Decls
+  ;; planted at reserved probe names must not make verification of honest
+  ;; theorems read false: the probe is a Name the env does not hold, chosen
+  ;; per call and confirmed absent by lookup.
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; probe squatting was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            from (kernel 'ansatz.kernel.name/from-string)
+            const (kernel 'ansatz.kernel.expr/const')
+            sort' (kernel 'ansatz.kernel.expr/sort')
+            zero @(kernel 'ansatz.kernel.level/zero)
+            mk-def (kernel 'ansatz.kernel.env/mk-def)
+            mk-thm (kernel 'ansatz.kernel.env/mk-thm)
+            lookup (kernel 'ansatz.kernel.env/lookup)
+            all-constants (kernel 'ansatz.kernel.env/all-constants)
+            c #(const (from %) [])
+            prop (sort' zero)
+            plant #(mk-def (from %) [] prop (c "True") :hints {:regular 1})
+            planted [(plant old-probe) (plant (str old-probe ".p0")) (plant (str old-probe ".p1"))]
+            sfx (System/nanoTime)
+            dir (str (Files/createTempDirectory "import-probe-plant" (make-array FileAttribute 0)))
+            ln (str "RvPl" sfx)
+            _ (is (nil? (ports/define! env [(list 'ansatz.core/inductive (symbol ln) [] '(z) (list 's ['n (symbol ln)]))])))
+            ln-path (str dir "/" ln ".cbor")
+            ex (persistence/export! env env codec ln-path {:include #{ln}})
+            hn (str "rvPlHonest" sfx)
+            honest-path (str dir "/honest.cbor")
+            _ (ports/write-decls! codec honest-path [(mk-thm (from hn) [] (c "True") (c "True.intro"))])
+            {:keys [state ports]} (cold-kernel-ports (set (:names ex)) codec planted)]
+        (is (every? #(some? (lookup @state (.name %))) planted) "the reserved names are held")
+        (testing "an honest theorem installs and verifies"
+          (let [before (count (all-constants @state))
+                r (persistence/import! ports ports ports honest-path)]
+            (is (true? (:installed r)) (pr-str r))
+            (is (true? (:all-verified r)) (pr-str r))
+            (is (true? (get-in r [:results hn])) (pr-str r))
+            (is (= 1 (- (count (all-constants @state)) before)))))
+        (testing "the recursive round trip installs and verifies"
+          (let [decls (:decls (ports/read-decls codec ln-path))
+                before (count (all-constants @state))
+                r (persistence/import! ports ports ports ln-path)]
+            (is (true? (:installed r)) (pr-str (dissoc r :results)))
+            (is (true? (:all-verified r)) (pr-str (into {} (remove val) (:results r))))
+            (is (= {} (:refused r)))
+            (is (seq (:results r)))
+            (is (every? true? (vals (:results r))))
+            (is (= (count decls) (- (count (all-constants @state)) before)) "delta = decl count")))
+        (testing "the probe name is retried when the env holds it, and fails closed when it always does"
+          (let [fresh-var (kernel 'hive-ansatz.adapters.ansatz/fresh-probe-name)
+                verifies? (kernel 'hive-ansatz.adapters.ansatz/kernel-verifies?)
+                t (mk-thm (from (str "rvPlRetry" sfx)) [] (c "True") (c "True.intro"))
+                taken (.name (first planted))]
+            (is (some? fresh-var) "a per-call probe name generator exists")
+            (when fresh-var
+              (let [real @fresh-var
+                    calls (atom 0)]
+                (with-redefs-fn {fresh-var (fn [] (if (= 1 (swap! calls inc)) taken (real)))}
+                  #(is (true? (verifies? @state t)) "a held name is skipped, a fresh one used"))
+                (is (< 1 @calls))
+                (with-redefs-fn {fresh-var (constantly taken)}
+                  #(is (false? (verifies? @state t)) "no absent name: fail closed"))))))))))
