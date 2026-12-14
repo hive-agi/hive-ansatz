@@ -67,7 +67,8 @@
                       (ex/let? e)   (do (go (ex/let-type e)) (go (ex/let-value e))
                                         (go (ex/let-body e)))
                       (ex/mdata? e) (go (ex/mdata-expr e))
-                      (ex/proj? e)  (go (ex/proj-struct e)))))]
+                      (ex/proj? e)  (do (vswap! out conj (ex/proj-type-name e))
+                                        (go (ex/proj-struct e))))))]
       (go root)
       @out)))
 
@@ -80,9 +81,37 @@
   "True when the kernel Name `n` is the Name its printed string parses to.
    (Name/mkStr ANONYMOUS \"R.law\") prints \"R.law\" but is one component, and
    (mkStr Foo \"1\") prints \"Foo.1\" but is not (mkNum Foo 1): every
-   string-keyed view (reports, present?, export) would name another constant."
+   string-keyed view (reports, present?, export) would name another constant.
+   A printed name that does not parse back (a digit-only component too big
+   for a Long makes from-string throw) is not canonical: false, never a throw."
   [n]
-  (= n (nm/from-string (str n))))
+  (try (= n (nm/from-string (str n)))
+       (catch Throwable _ false)))
+
+(def ^:private verify-probe-name
+  "The fresh name a theorem is re-checked under by `kernel-verifies?`. An env
+   that already holds it makes the check throw, so verification reads false."
+  (delay (nm/from-string "_hive_ansatz_verify_probe_")))
+
+(defn kernel-verifies?
+  "True only when the kernel admits `decl`'s value as a proof of its type
+   under the decl's OWN level params: `check-constant` of a theorem carrying
+   the decl's type, value and level params, under a fresh name, which is the
+   check admission runs. `env/verifies?` rebuilds the theorem with NO level
+   params, so it reads every universe-polymorphic theorem false (X.brecOn.eq
+   of each recursive inductive). Fail-closed: a missing type or value, a
+   value citing the decl's own name (the kernel never admits a theorem that
+   cites itself; in an env holding the decl the citation would resolve to
+   it), a level param the decl does not declare, or any kernel refusal reads
+   false."
+  [^Env env ^ConstantInfo decl]
+  (boolean
+   (and (some? (.type decl)) (some? (.value decl))
+        (not (contains? (decl-refs decl) (.name decl)))
+        (try (env/check-constant env (env/mk-thm @verify-probe-name (vec (.levelParams decl))
+                                                 (.type decl) (.value decl)))
+             true
+             (catch Throwable _ false)))))
 
 (defn- rule-key [^ConstantInfo$RecursorRule r]
   [(.ctor r) (.nfields r) (.rhs r)])
@@ -200,7 +229,7 @@
   (overlay [_] (vec (.allConstants ^Env @state)))
   (present? [_ decl-name] (some? (env/lookup @state (nm/from-string decl-name))))
   (add-decl! [_ decl] (swap! state #(.addConstant ^Env % decl)) nil)
-  (verify [_ decl] (boolean (env/verifies? @state (.type decl) (.value decl))))
+  (verify [_ decl] (kernel-verifies? @state decl))
   ports/IDeclResidency
   (resident? [_ decl] (some? (env/lookup @state (.name ^ConstantInfo decl)))))
 
@@ -214,7 +243,7 @@
     (reset! a/ansatz-env (.addConstant (kernel-env) decl))
     nil)
   (verify [_ decl]
-    (boolean (env/verifies? (kernel-env) (.type decl) (.value decl))))
+    (kernel-verifies? (kernel-env) decl))
 
   ports/IStaging
   (stage [_]

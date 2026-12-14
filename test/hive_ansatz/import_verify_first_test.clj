@@ -37,7 +37,8 @@
   (overlay [_] (vec (vals @names)))
   (present? [_ n] (contains? @names n))
   (add-decl! [_ d] (swap! names assoc (:n d) d) nil)
-  (verify [_ d] (and (not (:bad? d)) (every? #(contains? @names %) (:refs d))))
+  (verify [_ d] (and (not (:bad? d)) (not (:unverified? d))
+                     (every? #(contains? @names %) (:refs d))))
   ports/IStaging
   (stage [_] (assoc (->Fake (atom @names) store) :base @names))
   (admit! [_ scratch decls]
@@ -78,6 +79,22 @@
     (is (false? (get-in r [:results "ok_thm"])) "nothing reads as verified when nothing was installed")
     (is (= [] (:added r)))
     (is (not-any? #(ports/present? env %) ["ok_def" "ok_thm" "bad"]))))
+
+(deftest a-theorem-that-fails-verify-is-refused-with-a-reason
+  ;; the fake kernel admits it, but verify answers false: the report must say
+  ;; why nothing was installed, and nothing may read as skipped
+  (let [env (fake-env)
+        _ (import-decls! env "base" [{:n "held" :refs ["True"]}])
+        before @(:names env)
+        r (import-decls! env "a" [{:n "held" :refs ["True"]}
+                                  {:n "t" :thm? true :refs ["True"] :unverified? true}])]
+    (is (false? (:installed r)) (pr-str r))
+    (is (false? (:all-verified r)))
+    (is (= :not-verified (get-in r [:refused "t"])) (pr-str r))
+    (is (seq (:refused r)) "installed false is never reasonless")
+    (is (= [] (:added r)))
+    (is (= [] (:skipped r)) "a refusal reports nothing as skipped")
+    (is (= before @(:names env)) "delta 0")))
 
 (deftest a-resident-name-may-not-be-given-another-meaning
   (let [env (fake-env)
@@ -181,6 +198,145 @@
           (let [r (import! (write! "good-again" [ok-def ok-thm]))]
             (is (:all-verified r) (pr-str r))
             (is (= [] (:added r)))))))))
+
+;; ============================================================================
+;; Kernel: universe-polymorphic theorems (every recursive inductive has one)
+;; ============================================================================
+
+(defn- cold-kernel-ports
+  "Ports over an isolated kernel Env holding everything the live env holds
+   except `drop-names`: what a JVM that never defined them would have.
+   Staging and admission are the adapter's own (`admit`, `ScratchEnv`)."
+  [drop-names codec]
+  (let [all (kernel 'ansatz.kernel.env/all-constants)
+        add (kernel 'ansatz.kernel.env/add-constant)
+        lookup (kernel 'ansatz.kernel.env/lookup)
+        from (kernel 'ansatz.kernel.name/from-string)
+        admit (kernel 'hive-ansatz.adapters.ansatz/admit)
+        ->scratch (kernel 'hive-ansatz.adapters.ansatz/->ScratchEnv)
+        live ((kernel 'hive-ansatz.adapters.ansatz/live-env))
+        fresh ((kernel 'ansatz.kernel.env/enable-quot)
+               (reduce (fn [e ci] (if (contains? drop-names (str (.name ci))) e (add e ci)))
+                       ((kernel 'ansatz.kernel.env/empty-env))
+                       (all ((kernel 'ansatz.core/env)))))
+        state (atom fresh)]
+    {:state state
+     :ports (reify
+              ports/IProofEnv
+              (overlay [_] [])
+              (present? [_ n] (some? (lookup @state (from n))))
+              (add-decl! [_ _] (throw (ex-info "cold ports are written only through commit!" {})))
+              (verify [_ d] (ports/verify (->scratch (atom @state) @state) d))
+              ports/IStaging
+              (stage [_] (->scratch (atom @state) @state))
+              (admit! [_ s decls]
+                (let [{:keys [env refused]} (admit @(:state s) decls)]
+                  (when (empty? refused) (reset! (:state s) env))
+                  refused))
+              (commit! [_ s] (compare-and-set! state (:base s) @(:state s)))
+              ports/IDeclResidency
+              (resident? [_ d] (some? (lookup @state (.name d))))
+              ports/IDeclInfo
+              (decl-name [_ d] (ports/decl-name live d))
+              (theorem? [_ d] (ports/theorem? live d))
+              ports/IDeclRefs
+              (refs [_ d] (ports/refs live d))
+              ports/IDeclCodec
+              (write-decls! [_ path ds] (ports/write-decls! codec path ds))
+              (read-decls [_ path] (ports/read-decls codec path)))}))
+
+(deftest ^:kernel a-recursive-inductive-round-trips-into-a-cold-env
+  ;; X.brecOn.eq of every recursive inductive is universe-polymorphic. A
+  ;; verify that drops the level params reads every such theorem false, and
+  ;; the all-or-nothing gate then installs nothing.
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; the recursive round trip was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            all-constants (kernel 'ansatz.kernel.env/all-constants)
+            level-params #(vec (.levelParams %))
+            sfx (System/nanoTime)
+            n #(str % sfx)
+            dir (str (Files/createTempDirectory "import-recursive" (make-array FileAttribute 0)))
+            ln (n "RvLn") ev (n "RvEv") od (n "RvOd") tr (n "RvTr")
+            _ (is (nil? (ports/define! env
+                          [(list 'ansatz.core/inductive (symbol ln) [] '(z) (list 's ['n (symbol ln)]))
+                           (list 'ansatz.core/mutual
+                                 (list 'ansatz.core/inductive (symbol ev) [] '(zero) (list 'succ ['o (symbol od)]))
+                                 (list 'ansatz.core/inductive (symbol od) [] (list 'succ ['e (symbol ev)])))
+                           (list 'ansatz.core/inductive (symbol tr) [] (list 'node ['cs (list 'List (symbol tr))]))])))]
+        (doseq [[label include] [["single recursive" #{ln}]
+                                 ["mutual" #{ev od}]
+                                 ["nested" #{tr}]]]
+          (testing (str "a " label " inductive exported and imported cold installs and verifies")
+            (let [path (str dir "/" (first include) ".cbor")
+                  ex (persistence/export! env env codec path {:include include})
+                  decls (:decls (ports/read-decls codec path))
+                  thms (filter #(ports/theorem? env %) decls)
+                  {:keys [state ports]} (cold-kernel-ports (set (:names ex)) codec)
+                  before (count (all-constants @state))
+                  r (persistence/import! ports ports ports path)]
+              (is (some #(seq (level-params %)) thms) "the snapshot holds a universe-polymorphic theorem")
+              (is (some #(re-find #"\.brecOn\.eq$" (ports/decl-name env %)) thms))
+              (is (true? (:installed r)) (pr-str (dissoc r :results)))
+              (is (true? (:all-verified r)) (pr-str (into {} (remove val) (:results r))))
+              (is (= {} (:refused r)))
+              (is (= (count thms) (count (:results r))))
+              (is (every? true? (vals (:results r))))
+              (is (= (count decls) (- (count (all-constants @state)) before)) "delta = decl count"))))))))
+
+(deftest ^:kernel a-universe-polymorphic-theorem-verifies-and-a-false-one-does-not
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; poly verification was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            live @(kernel 'ansatz.core/ansatz-env)
+            from (kernel 'ansatz.kernel.name/from-string)
+            const (kernel 'ansatz.kernel.expr/const')
+            app (kernel 'ansatz.kernel.expr/app)
+            forall' (kernel 'ansatz.kernel.expr/forall')
+            lam (kernel 'ansatz.kernel.expr/lam)
+            bvar (kernel 'ansatz.kernel.expr/bvar)
+            sort' (kernel 'ansatz.kernel.expr/sort')
+            param (kernel 'ansatz.kernel.level/param)
+            mk-thm (kernel 'ansatz.kernel.env/mk-thm)
+            lookup (kernel 'ansatz.kernel.env/lookup)
+            u (param (from "u"))
+            ;; polyRefl.{u} : ∀ (a : Sort u) (x : a), @Eq.{u} a x x := fun a x => @Eq.refl.{u} a x
+            ty (forall' "a" (sort' u) (forall' "x" (bvar 0)
+                                               (app (app (app (const (from "Eq") [u]) (bvar 1)) (bvar 0)) (bvar 0))
+                                               :default) :default)
+            good (lam "a" (sort' u) (lam "x" (bvar 0) (app (app (const (from "Eq.refl") [u]) (bvar 1)) (bvar 0)) :default) :default)
+            sfx (System/nanoTime)
+            dir (str (Files/createTempDirectory "import-poly" (make-array FileAttribute 0)))
+            write! (fn [file decls]
+                     (let [path (str dir "/" file ".cbor")]
+                       (ports/write-decls! codec path decls)
+                       path))
+            pn (str "polyRefl" sfx)
+            poly (mk-thm (from pn) [(from "u")] ty good)]
+        (testing "verify answers the kernel's own admission, level params included"
+          (let [scratch (ports/stage env)]
+            (is (true? (ports/verify scratch poly)))
+            (is (true? (ports/verify env poly)))))
+        (testing "a poly theorem whose value does not prove its type reads false"
+          (let [bad (mk-thm (from (str "polyBad" sfx)) [(from "u")] ty (const (from "True.intro") []))]
+            (is (false? (ports/verify (ports/stage env) bad)))
+            (is (false? (ports/verify env bad)))))
+        (testing "a theorem citing a level param it does not declare reads false"
+          (let [undeclared (mk-thm (from (str "polyUndecl" sfx)) [] ty good)]
+            (is (false? (ports/verify (ports/stage env) undeclared)))))
+        (testing "import! of polyRefl.{u} installs and verifies it"
+          (let [r (persistence/import! env env codec (write! "poly" [poly]))]
+            (is (true? (:installed r)) (pr-str r))
+            (is (true? (get-in r [:results pn])) (pr-str r))
+            (is (some? (lookup @live (from pn))))))))))
 
 ;; ============================================================================
 ;; Kernel: a Name is not its printed string
@@ -304,3 +460,55 @@
                 (is (:all-verified r) (pr-str r))
                 (is (= [] (:added r)))
                 (is (identical? before (env-now)) "an identical opaque re-import is a no-op")))))))))
+
+(deftest ^:kernel a-digit-component-too-big-for-a-long-is-refused-not-thrown
+  ;; from-string reads a digit-only component as a number: one too big for a
+  ;; Long throws NumberFormatException. The gate answers false instead, and
+  ;; import! reports the refusal.
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; the big-digit name was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            live @(kernel 'ansatz.core/ansatz-env)
+            from (kernel 'ansatz.kernel.name/from-string)
+            mk-str (kernel 'ansatz.kernel.name/mk-str)
+            const (kernel 'ansatz.kernel.expr/const')
+            mk-thm (kernel 'ansatz.kernel.env/mk-thm)
+            canonical? (kernel 'hive-ansatz.adapters.ansatz/canonical-name?)
+            big (mk-str (from (str "rvBig" (System/nanoTime))) "99999999999999999999")
+            s (str big)
+            path (str (Files/createTempDirectory "import-big-digit" (make-array FileAttribute 0)) "/big.cbor")
+            _ (ports/write-decls! codec path [(mk-thm big [] (const (from "True") []) (const (from "True.intro") []))])
+            before @live
+            r (try (persistence/import! env env codec path) (catch Throwable t {:threw (str t)}))]
+        (is (false? (canonical? big)))
+        (is (nil? (:threw r)) (pr-str r))
+        (is (false? (:installed r)) (pr-str r))
+        (is (= :name-not-canonical (get-in r [:refused s])) (pr-str r))
+        (is (= [] (:added r)))
+        (is (= [] (:skipped r)))
+        (is (every? false? (vals (:results r))))
+        (is (identical? before @live) "delta 0")))))
+
+(deftest ^:kernel refs-of-a-projection-name-its-structure
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)]
+    (if-not live-env
+      (println "SKIP: the ansatz kernel is not on the classpath; proj refs were not measured")
+      (let [env (live-env)
+            _ (ports/present? env "Nat")
+            from (kernel 'ansatz.kernel.name/from-string)
+            const (kernel 'ansatz.kernel.expr/const')
+            app (kernel 'ansatz.kernel.expr/app)
+            proj (kernel 'ansatz.kernel.expr/proj)
+            lit-nat (kernel 'ansatz.kernel.expr/lit-nat)
+            mk-def (kernel 'ansatz.kernel.env/mk-def)
+            st (str "RvSt" (System/nanoTime))
+            _ (is (nil? (ports/define! env [(list 'ansatz.core/structure (symbol st) [] '(a Nat) '(b Nat))])))
+            v (proj (from st) 0 (app (app (const (from (str st ".mk")) []) (lit-nat 1)) (lit-nat 2)))
+            d (mk-def (from (str st "Use")) [] (const (from "Nat") []) v :hints {:regular 1})
+            refs (set (ports/refs env d))]
+        (is (contains? refs st) (pr-str refs))
+        (is (contains? refs (str st ".mk")) (pr-str refs))))))

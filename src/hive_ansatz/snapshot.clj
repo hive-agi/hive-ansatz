@@ -93,7 +93,9 @@
    (cond-> (assoc (import-report plan results missing)
                   :installed installed
                   :refused refused)
-     (not installed) (assoc :added [] :all-verified false))))
+     ;; a refusal adds nothing and skips nothing: the plan was computed from
+     ;; printed names before the gate ran, so it may not stand in a refusal
+     (not installed) (assoc :added [] :skipped [] :all-verified false))))
 
 (m/=> import-report [:function
                      [:=> [:cat schema/ImportPlan schema/VerifyResults] schema/ImportReport]

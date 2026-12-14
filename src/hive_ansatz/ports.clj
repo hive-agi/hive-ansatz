@@ -17,7 +17,9 @@
   (add-decl! [this decl]
     "Add an opaque decl to the environment. Returns nil.")
   (verify [this decl]
-    "Kernel-check the decl's proof term against its type. Returns boolean."))
+    "Kernel-check the decl's proof term against its type, under the decl's
+     own level params (a universe-polymorphic theorem verifies). Returns
+     boolean; anything the kernel did not admit is false."))
 
 (defprotocol IDeclInfo
   "Pure introspection over opaque decls."
@@ -48,7 +50,11 @@
      not the name its printed string parses to, so every string-keyed view of
      it would name another constant; checked first, and it refuses the whole
      snapshot), :kernel-refused, :unresolved (names a constant nothing holds)
-     or :resident-differs. Empty when all were.")
+     or :resident-differs. Empty when all were.
+     A third-party admit! MUST enforce canonicality (refuse :name-not-canonical
+     before admitting anything): import! keys its report by printed names,
+     and an env without IDeclResidency is asked `present?` on that string, so
+     an admit! that skips the check lets one name stand for another.")
   (commit! [this scratch]
     "Make `scratch` the live environment. Returns false, installing
      nothing, when the live environment changed since `stage`."))

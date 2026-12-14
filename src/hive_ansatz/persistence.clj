@@ -82,6 +82,9 @@
    refused (:name-not-canonical) and the whole snapshot with it: every key of
    the report is that printed string. Residency (:skipped) is asked of the
    decl itself (`ports/IDeclResidency`) when the env offers it.
+   A theorem the kernel admitted but `ports/verify` answers false for is
+   refused :not-verified. Whenever `:installed` is false, `:refused` names a
+   reason, and `:added` and `:skipped` are both empty.
    Returns an ImportReport; `:installed` says whether the env changed.
    `:results` is KERNEL ACCEPTANCE (the theorem type-checks in the env the
    snapshot made), not an axiom-closure verdict: a theorem proved from an
@@ -110,7 +113,12 @@
                                  :let [n (ports/decl-name info d)]]
                              [n (and (empty? refused)
                                      (boolean (ports/verify scratch d)))]))
-            ok? (and (empty? refused) (every? val verified))
+            ;; every admitted theorem the kernel did not verify is named, so
+            ;; installed false is never reasonless
+            refused (into refused
+                          (when (empty? refused)
+                            (for [[n ok] verified :when (not ok)] [n :not-verified])))
+            ok? (empty? refused)
             installed (and ok? (boolean (ports/commit! env scratch)))
             results (update-vals verified #(and % installed))
             refused (cond-> refused
