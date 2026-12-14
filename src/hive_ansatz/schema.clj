@@ -46,7 +46,9 @@
    [:skipped [:vector DeclName]]
    [:all-verified :boolean]
    [:results VerifyResults]
-   [:missing {:optional true} [:map-of :string [:vector :string]]]])
+   [:missing {:optional true} [:map-of :string [:vector :string]]]
+   [:installed {:optional true} :boolean]
+   [:refused {:optional true} [:map-of :string :keyword]]])
 
 ;; ── A lifted foreign function, proven and persisted ─────────────────────────
 

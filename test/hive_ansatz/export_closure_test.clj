@@ -45,6 +45,13 @@
   (present? [_ n] (contains? @env-names n))
   (add-decl! [_ d] (swap! env-names assoc (:n d) d) nil)
   (verify [_ d] (every? #(contains? @env-names %) (:refs d)))
+  ports/IStaging
+  (stage [_] (assoc (->RefPorts (atom @env-names) store) :base @env-names))
+  (admit! [_ scratch decls]
+    (swap! (:env-names scratch) into (map (juxt :n identity))
+           (remove #(contains? @(:env-names scratch) (:n %)) decls))
+    {})
+  (commit! [_ scratch] (compare-and-set! env-names (:base scratch) @(:env-names scratch)))
   ports/IDeclInfo
   (decl-name [_ d] (:n d))
   (theorem? [_ d] (boolean (:thm d)))
@@ -113,6 +120,9 @@
   (let [lookup (requiring-resolve 'ansatz.kernel.env/lookup)
         from   (requiring-resolve 'ansatz.kernel.name/from-string)
         verifies? (requiring-resolve 'ansatz.kernel.env/verifies?)
+        admit  (requiring-resolve 'hive-ansatz.adapters.ansatz/admit)
+        ->scratch (requiring-resolve 'hive-ansatz.adapters.ansatz/->ScratchEnv)
+        scratch (fn [e] (->scratch (atom e) e))
         live   ((adapter 'hive-ansatz.adapters.ansatz/live-env))
         state  (atom kernel-env)]
     (reify
@@ -121,6 +131,13 @@
       (present? [_ n] (some? (lookup @state (from n))))
       (add-decl! [_ d] (reset! state (.addConstant ^ansatz.kernel.Env @state d)) nil)
       (verify [_ d] (boolean (verifies? @state (.type d) (.value d))))
+      ports/IStaging
+      (stage [_] (scratch @state))
+      (admit! [_ s decls]
+        (let [{:keys [env refused]} (admit @(:state s) decls)]
+          (when (empty? refused) (reset! (:state s) env))
+          refused))
+      (commit! [_ s] (compare-and-set! state (:base s) @(:state s)))
       ports/IDeclInfo
       (decl-name [_ d] (ports/decl-name live d))
       (theorem? [_ d] (ports/theorem? live d))
