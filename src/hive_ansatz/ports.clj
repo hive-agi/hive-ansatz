@@ -32,6 +32,24 @@
   (refs [this decl]
     "Names (strings) of the constants the decl's type and value refer to."))
 
+(defprotocol IStaging
+  "What makes an import all-or-nothing: a scratch copy of the environment
+   the kernel checks declarations into before the live environment sees any
+   of them. An environment without it is not imported into."
+  (stage [this]
+    "A scratch copy of the environment: an IProofEnv whose additions the
+     live environment does not see until `commit!`.")
+  (admit! [this scratch decls]
+    "Kernel-check `decls` into `scratch` in dependency order (an inductive
+     block as one unit). A decl whose name the environment already holds is
+     not added again when it equals the resident one (kind, level params,
+     type, value, every record of a block). Returns a map from decl name to
+     the reason it was not admitted: :kernel-refused, :unresolved (names a
+     constant nothing holds) or :resident-differs. Empty when all were.")
+  (commit! [this scratch]
+    "Make `scratch` the live environment. Returns false, installing
+     nothing, when the live environment changed since `stage`."))
+
 (defprotocol IDeclCodec
   "Serialization of opaque decls to/from a durable snapshot file."
   (write-decls! [this path decls]

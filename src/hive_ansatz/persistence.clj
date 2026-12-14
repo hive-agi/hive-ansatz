@@ -65,19 +65,37 @@
               [n gone])))))
 
 (defn import!
-  "Add absent decls from the snapshot at `path` into the env, then
-   kernel-verify EVERY theorem in the snapshot. Returns an ImportReport."
+  "Install the snapshot at `path` into the env all or nothing. Every decl is
+   kernel-checked into a scratch copy of the env (`ports/IStaging`) and
+   every theorem re-verified there; the env is changed only when the kernel
+   admitted every decl and verified every theorem. A decl whose name the env
+   already holds must equal the resident one: a snapshot may not give a
+   resident name another meaning (:resident-differs), and an identical
+   re-import adds nothing. An env without IStaging is never written to.
+   Returns an ImportReport; `:installed` says whether the env changed."
   [env info codec path]
   (let [{:keys [decls]} (ports/read-decls codec path)
         metas (mapv #(meta-of info %) decls)
         plan (snapshot/import-plan metas #(ports/present? env %))
-        to-add (set (:add plan))]
-    (doseq [d decls
-            :when (contains? to-add (ports/decl-name info d))]
-      (ports/add-decl! env d))
-    (let [results (into {}
-                        (for [d decls
-                              :when (ports/theorem? info d)]
-                          [(ports/decl-name info d)
-                           (boolean (ports/verify env d))]))]
-      (snapshot/import-report plan results (diagnose-missing env info decls results)))))
+        theorems (filter #(ports/theorem? info %) decls)]
+    (if-not (satisfies? ports/IStaging env)
+      (snapshot/import-report plan
+                              (into {} (map (fn [d] [(ports/decl-name info d) false])) theorems)
+                              {}
+                              {:installed false
+                               :refused (into {} (map (fn [m] [(:name m) :no-staging])) metas)})
+      (let [scratch (ports/stage env)
+            refused (ports/admit! env scratch decls)
+            verified (into {}
+                           (for [d theorems
+                                 :let [n (ports/decl-name info d)]]
+                             [n (and (empty? refused)
+                                     (boolean (ports/verify scratch d)))]))
+            ok? (and (empty? refused) (every? val verified))
+            installed (and ok? (boolean (ports/commit! env scratch)))
+            results (update-vals verified #(and % installed))
+            refused (cond-> refused
+                      (and ok? (not installed))
+                      (into (map (fn [m] [(:name m) :env-changed])) metas))]
+        (snapshot/import-report plan results (diagnose-missing scratch info decls results)
+                                {:installed installed :refused refused})))))

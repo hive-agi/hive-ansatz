@@ -88,10 +88,20 @@
             :skipped (:skip plan)
             :all-verified (every? val results)
             :results results}
-     (seq missing) (assoc :missing missing))))
+     (seq missing) (assoc :missing missing)))
+  ([plan results missing {:keys [installed refused]}]
+   (cond-> (assoc (import-report plan results missing)
+                  :installed installed
+                  :refused refused)
+     (not installed) (assoc :added [] :all-verified false))))
 
 (m/=> import-report [:function
                      [:=> [:cat schema/ImportPlan schema/VerifyResults] schema/ImportReport]
                      [:=> [:cat schema/ImportPlan schema/VerifyResults
                            [:map-of :string [:vector :string]]]
+                      schema/ImportReport]
+                     [:=> [:cat schema/ImportPlan schema/VerifyResults
+                           [:map-of :string [:vector :string]]
+                           [:map [:installed :boolean]
+                            [:refused [:map-of :string :keyword]]]]
                       schema/ImportReport]])

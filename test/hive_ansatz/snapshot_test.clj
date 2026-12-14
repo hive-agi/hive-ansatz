@@ -71,6 +71,14 @@
   (add-decl! [_ d] (swap! env-names assoc (:n d) d) nil)
   (verify [_ _] verify-result)
 
+  ports/IStaging
+  (stage [_] (assoc (->FakePorts (atom @env-names) store verify-result) :base @env-names))
+  (admit! [_ scratch decls]
+    (swap! (:env-names scratch) into (map (juxt :n identity))
+           (remove #(contains? @(:env-names scratch) (:n %)) decls))
+    {})
+  (commit! [_ scratch] (compare-and-set! env-names (:base scratch) @(:env-names scratch)))
+
   ports/IDeclInfo
   (decl-name [_ d] (:n d))
   (theorem? [_ d] (boolean (:thm d)))

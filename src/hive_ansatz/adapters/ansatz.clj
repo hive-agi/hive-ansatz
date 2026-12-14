@@ -19,7 +19,8 @@
             [ansatz.kernel.name :as nm]
             [boring.core :as boring]
             [hive-schemas.proven :as proven])
-  (:import [java.nio.file Files OpenOption]
+  (:import [ansatz.kernel ConstantInfo ConstantInfo$RecursorRule Env]
+           [java.nio.file Files OpenOption]
            [java.io File]))
 
 (def ^:private kernel-registry
@@ -70,6 +71,121 @@
       (go root)
       @out)))
 
+(defn- decl-refs
+  "Names of the constants `decl`'s type and value mention."
+  [^ConstantInfo decl]
+  (into (const-names (.type decl)) (some-> (.value decl) const-names)))
+
+(defn- value-of
+  "The decl's value, or a value equal to nothing when it cannot be read."
+  [^ConstantInfo decl]
+  (try (.getValue decl) (catch Throwable _ (Object.))))
+
+(defn- rule-key [^ConstantInfo$RecursorRule r]
+  [(.ctor r) (.nfields r) (.rhs r)])
+
+(defn same-decl?
+  "True when `a` and `b` are the same declaration: kind, name, level params,
+   type, value, and every field an inductive type, constructor or recursor
+   record carries."
+  [^ConstantInfo a ^ConstantInfo b]
+  (and (= (.tag a) (.tag b))
+       (= (.name a) (.name b))
+       (= (vec (.levelParams a)) (vec (.levelParams b)))
+       (= (.type a) (.type b))
+       (= (value-of a) (value-of b))
+       (= (.getHintsCode a) (.getHintsCode b))
+       (= (.safety a) (.safety b))
+       (= (.quotKind a) (.quotKind b))
+       (= (vec (.all a)) (vec (.all b)))
+       (= (.numParams a) (.numParams b))
+       (= (.numIndices a) (.numIndices b))
+       (= (vec (.ctors a)) (vec (.ctors b)))
+       (= (.numNested a) (.numNested b))
+       (= (.isRec a) (.isRec b))
+       (= (.isReflexive a) (.isReflexive b))
+       (= (.isUnsafe a) (.isUnsafe b))
+       (= (.inductName a) (.inductName b))
+       (= (.cidx a) (.cidx b))
+       (= (.numFields a) (.numFields b))
+       (= (.numMotives a) (.numMotives b))
+       (= (.numMinors a) (.numMinors b))
+       (= (mapv rule-key (.rules a)) (mapv rule-key (.rules b)))
+       (= (.isK a) (.isK b))))
+
+(defn- admission-units
+  "`decls` grouped as the kernel admits them: an inductive block (its types,
+   constructors and recursors) is one unit, every other decl a unit alone."
+  [decls]
+  (let [by-name (into {} (map (juxt #(str (.name ^ConstantInfo %)) identity)) decls)
+        block (fn [^ConstantInfo d]
+                (cond
+                  (or (.isInduct d) (.isRecursor d)) (set (map str (.all d)))
+                  (.isCtor d) (some->> (get by-name (str (.inductName d)))
+                                       (#(.all ^ConstantInfo %)) (map str) set)))]
+    (vals (reduce (fn [units ^ConstantInfo d]
+                    (update units (or (block d) (str (.name d))) (fnil conj []) d))
+                  {} decls))))
+
+(defn- admit-unit
+  "`env` with `unit` checked in by the kernel: an inductive block through the
+   bundle check (the kernel regenerates the block and requires every record
+   to equal what it generated), any other decl through `check-constant`.
+   Throws when the kernel refuses."
+  ^Env [^Env env unit]
+  (if (some #(.isInduct ^ConstantInfo %) unit)
+    (let [inductives (filter #(.isInduct ^ConstantInfo %) unit)
+          ^ConstantInfo head (first inductives)]
+      (env/check-inductive-bundle
+       env (env/mk-inductive-bundle (seq (.levelParams head)) (.numParams head) (.isUnsafe head)
+                                    inductives
+                                    (filter #(.isCtor ^ConstantInfo %) unit)
+                                    (filter #(.isRecursor ^ConstantInfo %) unit))))
+    (reduce env/check-constant env unit)))
+
+(defn admit
+  "Check `decls` into a copy of the kernel Env `base` without touching
+   `base` (the Env is immutable) and answer `{:env :refused}`. A decl whose
+   name `base` holds is not checked again when it equals the resident decl
+   (`same-decl?`), and is refused as :resident-differs when it does not: a
+   snapshot may not give a resident name another meaning. The other units
+   are admitted in dependency order; a unit the kernel refuses is
+   :kernel-refused, one naming a constant nothing holds (or a refused decl)
+   is :unresolved. `:refused` maps decl names to those reasons."
+  [^Env base decls]
+  (let [name-of #(str (.name ^ConstantInfo %))
+        resident #(env/lookup base (.name ^ConstantInfo %))
+        squatted (into {} (for [d decls
+                                :let [r (resident d)]
+                                :when (and r (not (same-decl? r d)))]
+                            [(name-of d) :resident-differs]))]
+    (if (seq squatted)
+      {:env base :refused squatted}
+      (let [units (remove #(every? resident %) (admission-units decls))
+            needs (into {} (map (fn [unit]
+                                  (let [own (set (map name-of unit))]
+                                    [unit (remove own (mapcat decl-refs unit))])))
+                        units)]
+        (loop [e base pending units refused {}]
+          (let [held? #(some? (env/lookup e (nm/from-string %)))
+                ready (filter #(every? held? (needs %)) pending)]
+            (if (empty? ready)
+              {:env e
+               :refused (into refused (for [u pending d u] [(name-of d) :unresolved]))}
+              (let [[e refused] (reduce (fn [[e refused] unit]
+                                          (try [(admit-unit e unit) refused]
+                                               (catch Throwable _
+                                                 [e (into refused (map (fn [d] [(name-of d) :kernel-refused])) unit)])))
+                                        [e refused] ready)]
+                (recur e (remove (set ready) pending) refused)))))))))
+
+(defrecord ScratchEnv [state base]
+  ports/IProofEnv
+  (overlay [_] (vec (.allConstants ^Env @state)))
+  (present? [_ decl-name] (some? (env/lookup @state (nm/from-string decl-name))))
+  (add-decl! [_ decl] (swap! state #(.addConstant ^Env % decl)) nil)
+  (verify [_ decl] (boolean (env/verifies? @state (.type decl) (.value decl)))))
+
 (defrecord LiveAnsatzEnv []
   ports/IProofEnv
   (overlay [_]
@@ -81,6 +197,17 @@
     nil)
   (verify [_ decl]
     (boolean (env/verifies? (kernel-env) (.type decl) (.value decl))))
+
+  ports/IStaging
+  (stage [_]
+    (let [base (kernel-env)]
+      (->ScratchEnv (atom base) base)))
+  (admit! [_ scratch decls]
+    (let [{:keys [env refused]} (admit @(:state scratch) decls)]
+      (when (empty? refused) (reset! (:state scratch) env))
+      refused))
+  (commit! [_ scratch]
+    (compare-and-set! a/ansatz-env (:base scratch) @(:state scratch)))
 
   ports/IDeclInfo
   (decl-name [_ decl] (str (.name decl)))
