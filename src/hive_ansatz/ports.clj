@@ -44,11 +44,23 @@
      block as one unit). A decl whose name the environment already holds is
      not added again when it equals the resident one (kind, level params,
      type, value, every record of a block). Returns a map from decl name to
-     the reason it was not admitted: :kernel-refused, :unresolved (names a
-     constant nothing holds) or :resident-differs. Empty when all were.")
+     the reason it was not admitted: :name-not-canonical (the decl's name is
+     not the name its printed string parses to, so every string-keyed view of
+     it would name another constant; checked first, and it refuses the whole
+     snapshot), :kernel-refused, :unresolved (names a constant nothing holds)
+     or :resident-differs. Empty when all were.")
   (commit! [this scratch]
     "Make `scratch` the live environment. Returns false, installing
      nothing, when the live environment changed since `stage`."))
+
+(defprotocol IDeclResidency
+  "Optional: whether the environment holds a decl under the decl's OWN name.
+   A prover name is structured data, and two different names may print the
+   same string, so `present?` on the printed name can answer for another
+   constant. An env without it is asked `present?` on `decl-name`."
+  (resident? [this decl]
+    "True when the environment holds a constant under `decl`'s name, compared
+     as the prover's name value, not as its printed string."))
 
 (defprotocol IDeclCodec
   "Serialization of opaque decls to/from a durable snapshot file."

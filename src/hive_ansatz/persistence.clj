@@ -19,10 +19,16 @@
   ([env info codec path] (export! env info codec path {}))
   ([env info codec path spec]
    (let [decls (ports/overlay env)
-         by-name (into {} (map (fn [d] [(ports/decl-name info d) d])) decls)
-         spec (snapshot/expand-spec spec (keys by-name))
+         spec (snapshot/expand-spec spec (vec (distinct (map #(ports/decl-name info %) decls))))
          metas (snapshot/select (mapv #(meta-of info %) decls) spec)
-         selected (mapv (comp by-name :name) metas)]
+         ;; the decl objects themselves, not a map keyed by printed name:
+         ;; two decls whose names print alike are both written, never one
+         ;; silently standing for the other
+         keep (set (map :name metas))
+         selected (->> decls
+                       (filter #(contains? keep (ports/decl-name info %)))
+                       (sort-by #(ports/decl-name info %))
+                       vec)]
      (ports/write-decls! codec path selected)
      (snapshot/export-report path metas))))
 
@@ -72,11 +78,24 @@
    already holds must equal the resident one: a snapshot may not give a
    resident name another meaning (:resident-differs), and an identical
    re-import adds nothing. An env without IStaging is never written to.
-   Returns an ImportReport; `:installed` says whether the env changed."
+   A decl whose prover name is not the name its printed string parses to is
+   refused (:name-not-canonical) and the whole snapshot with it: every key of
+   the report is that printed string. Residency (:skipped) is asked of the
+   decl itself (`ports/IDeclResidency`) when the env offers it.
+   Returns an ImportReport; `:installed` says whether the env changed.
+   `:results` is KERNEL ACCEPTANCE (the theorem type-checks in the env the
+   snapshot made), not an axiom-closure verdict: a theorem proved from an
+   axiom or sorryAx reads true. A level-param rename of a resident decl
+   ({u} vs {v}) fails closed as :resident-differs."
   [env info codec path]
   (let [{:keys [decls]} (ports/read-decls codec path)
         metas (mapv #(meta-of info %) decls)
-        plan (snapshot/import-plan metas #(ports/present? env %))
+        resident (if (satisfies? ports/IDeclResidency env)
+                   (into #{} (comp (filter #(ports/resident? env %))
+                                   (map #(ports/decl-name info %)))
+                         decls)
+                   #(ports/present? env %))
+        plan (snapshot/import-plan metas resident)
         theorems (filter #(ports/theorem? info %) decls)]
     (if-not (satisfies? ports/IStaging env)
       (snapshot/import-report plan

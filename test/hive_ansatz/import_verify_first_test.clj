@@ -181,3 +181,126 @@
           (let [r (import! (write! "good-again" [ok-def ok-thm]))]
             (is (:all-verified r) (pr-str r))
             (is (= [] (:added r)))))))))
+
+;; ============================================================================
+;; Kernel: a Name is not its printed string
+;; ============================================================================
+
+(deftest ^:kernel a-name-that-does-not-round-trip-installs-nothing
+  ;; (Name/mkStr ANONYMOUS "R.law") prints "R.law" but is ONE component, and
+  ;; (mkStr Foo "1") prints "Foo.1" but is not (mkNum Foo 1). CBOR carries
+  ;; them exactly. A snapshot naming one of them must not install, must not
+  ;; read as skipped, and must not attest a theorem under its twin's name.
+  (let [live-env (kernel 'hive-ansatz.adapters.ansatz/live-env)
+        cbor (kernel 'hive-ansatz.adapters.ansatz/cbor-codec)]
+    (if-not (and live-env cbor)
+      (println "SKIP: the ansatz kernel is not on the classpath; name canonicality was not measured")
+      (let [env (live-env)
+            codec (cbor)
+            _ (ports/present? env "Nat")
+            live @(kernel 'ansatz.core/ansatz-env)
+            env-now #(deref live)
+            from (kernel 'ansatz.kernel.name/from-string)
+            mk-str (kernel 'ansatz.kernel.name/mk-str)
+            mk-num (kernel 'ansatz.kernel.name/mk-num)
+            one #(mk-str ((kernel 'ansatz.kernel.name/anonymous)) %)
+            const (kernel 'ansatz.kernel.expr/const')
+            app (kernel 'ansatz.kernel.expr/app)
+            sort' (kernel 'ansatz.kernel.expr/sort')
+            zero @(kernel 'ansatz.kernel.level/zero)
+            mk-def (kernel 'ansatz.kernel.env/mk-def)
+            mk-thm (kernel 'ansatz.kernel.env/mk-thm)
+            mk-opaque (kernel 'ansatz.kernel.env/mk-opaque)
+            lookup (kernel 'ansatz.kernel.env/lookup)
+            all-constants (kernel 'ansatz.kernel.env/all-constants)
+            same-decl? (kernel 'hive-ansatz.adapters.ansatz/same-decl?)
+            k #(const % [])
+            c #(k (from %))
+            prop (sort' zero)
+            sorry-of #(app (app (const (from "sorryAx") [zero]) %) (c "Bool.false"))
+            sfx (System/nanoTime)
+            n #(str % sfx)
+            dir (str (Files/createTempDirectory "import-name-canonical" (make-array FileAttribute 0)))
+            write! (fn [file decls]
+                     (let [path (str dir "/" file ".cbor")]
+                       (ports/write-decls! codec path decls)
+                       path))
+            import! #(persistence/import! env env codec %)
+            fails-closed (fn [r before reason names]
+                           (is (false? (:installed r)) (pr-str r))
+                           (is (false? (:all-verified r)) (pr-str r))
+                           (is (= [] (:added r)) (pr-str r))
+                           (is (every? false? (vals (:results r))) (pr-str r))
+                           (doseq [nm names]
+                             (is (= reason (get-in r [:refused nm])) (pr-str r)))
+                           (is (identical? before (env-now)) "the live env is unchanged: delta 0"))
+            law-s (str "rvH" sfx ".law")
+            law (from law-s)
+            law-one (one law-s)
+            law-true (mk-def law [] prop (c "True") :hints {:regular 1})]
+        (testing "the adversarial names print like their twins and are other Names"
+          (is (= law-s (str law-one)))
+          (is (not= law law-one))
+          (let [foo (from "Foo")]
+            (is (= (str (mk-num foo 1)) (str (mk-str foo "1"))))
+            (is (not= (mk-num foo 1) (mk-str foo "1")))))
+        (testing "every constant of the booted env round-trips its printed name"
+          (let [all (vec (all-constants (env-now)))]
+            (is (< 7000 (count all)) (str (count all) " constants"))
+            (is (= [] (mapv #(str (.name %)) (remove #(= (from (str (.name %))) (.name %)) all))))))
+        (is (:installed (import! (write! "law" [law-true]))) "the resident hierarchical law := True")
+        (testing "a one-component name may not shadow a resident hierarchical name"
+          (let [before (env-now)
+                law-false (mk-def law-one [] prop (c "False") :hints {:regular 1})
+                use (mk-thm (from (n "rvLawUse")) [] (k law-one) (sorry-of (k law-one)))
+                r (import! (write! "shadow" [law-false use]))]
+            (fails-closed r before :name-not-canonical [law-s])
+            (is (= [] (:skipped r)) "the one-component name is not the resident's name")
+            (is (nil? (lookup (env-now) law-one)))
+            (is (same-decl? law-true (lookup (env-now) law)) "the resident meaning is untouched")))
+        (testing "a numeric-component twin may not carry a sorry proof of False"
+          (let [foo (from (n "rvFoo"))
+                s (str (mk-num foo 1))
+                honest (mk-thm (mk-num foo 1) [] (c "True") (c "True.intro"))
+                _ (is (:installed (import! (write! "num-honest" [honest]))))
+                before (env-now)
+                evil (mk-thm (mk-str foo "1") [] (c "False") (sorry-of (c "False")))
+                r (import! (write! "num-evil" [evil]))]
+            (fails-closed r before :name-not-canonical [s])
+            (is (false? (get-in r [:results s])) "no theorem reads verified under the twin's name")
+            (is (= [] (:skipped r)))
+            (is (nil? (lookup (env-now) (mk-str foo "1"))))))
+        (testing "a fresh one-component sorry theorem of False installs nothing, twice"
+          (let [s (str "rvR" sfx ".evil")
+                path (write! "fresh" [(mk-thm (one s) [] (c "False") (sorry-of (c "False")))])
+                before (env-now)]
+            (fails-closed (import! path) before :name-not-canonical [s])
+            (fails-closed (import! path) before :name-not-canonical [s])))
+        (testing "an honest one-component def and a theorem citing it are refused for their name"
+          (let [ds (str "rvD" sfx ".d")
+                d (mk-def (one ds) [] prop (c "True") :hints {:regular 1})
+                t (mk-thm (from (n "rvDt")) [] (k (one ds)) (c "True.intro"))
+                before (env-now)]
+            (fails-closed (import! (write! "honest-one" [d t])) before :name-not-canonical [ds])))
+        (testing "a one-component dep beside its resident hierarchical twin is refused for its name"
+          (let [d (mk-def law-one [] prop (c "True") :hints {:regular 1})
+                t (mk-thm (from (n "rvTwinT")) [] (k law-one) (c "True.intro"))
+                before (env-now)]
+            (fails-closed (import! (write! "twin" [d t])) before :name-not-canonical [law-s])))
+        (testing "a canonical theorem citing a one-component constant nothing holds is :unresolved"
+          (let [t (mk-thm (from (n "rvCite")) [] (k law-one) (c "True.intro"))
+                before (env-now)]
+            (fails-closed (import! (write! "cite-one" [t])) before :unresolved [(n "rvCite")])))
+        (testing "two OPAQUE decls with different values are different decls"
+          (let [on (from (n "rvOpq"))
+                t (mk-opaque on [] (c "Bool") (c "Bool.true"))
+                f (mk-opaque on [] (c "Bool") (c "Bool.false"))]
+            (is (false? (same-decl? t f)))
+            (is (true? (same-decl? t (mk-opaque on [] (c "Bool") (c "Bool.true")))))
+            (is (:installed (import! (write! "opq" [t]))))
+            (let [before (env-now)]
+              (fails-closed (import! (write! "opq-false" [f])) before :resident-differs [(n "rvOpq")])
+              (let [r (import! (write! "opq-again" [t]))]
+                (is (:all-verified r) (pr-str r))
+                (is (= [] (:added r)))
+                (is (identical? before (env-now)) "an identical opaque re-import is a no-op")))))))))

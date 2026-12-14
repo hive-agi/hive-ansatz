@@ -52,15 +52,15 @@
     n))
 
 (defn- const-names
-  "Names of every constant a kernel Expr mentions (shared subterms are
-   visited once)."
+  "The kernel Names (not their printed strings) of every constant a kernel
+   Expr mentions (shared subterms are visited once)."
   [root]
   (let [seen (java.util.IdentityHashMap.)
         out  (volatile! #{})]
     (letfn [(go [e]
               (when-not (.containsKey seen e)
                 (.put seen e true)
-                (cond (ex/const? e) (vswap! out conj (str (ex/const-name e)))
+                (cond (ex/const? e) (vswap! out conj (ex/const-name e))
                       (ex/app? e)   (do (go (ex/app-fn e)) (go (ex/app-arg e)))
                       (ex/lam? e)   (do (go (ex/lam-type e)) (go (ex/lam-body e)))
                       (ex/forall? e) (do (go (ex/forall-type e)) (go (ex/forall-body e)))
@@ -72,28 +72,33 @@
       @out)))
 
 (defn- decl-refs
-  "Names of the constants `decl`'s type and value mention."
+  "Kernel Names of the constants `decl`'s type and value mention."
   [^ConstantInfo decl]
   (into (const-names (.type decl)) (some-> (.value decl) const-names)))
 
-(defn- value-of
-  "The decl's value, or a value equal to nothing when it cannot be read."
-  [^ConstantInfo decl]
-  (try (.getValue decl) (catch Throwable _ (Object.))))
+(defn canonical-name?
+  "True when the kernel Name `n` is the Name its printed string parses to.
+   (Name/mkStr ANONYMOUS \"R.law\") prints \"R.law\" but is one component, and
+   (mkStr Foo \"1\") prints \"Foo.1\" but is not (mkNum Foo 1): every
+   string-keyed view (reports, present?, export) would name another constant."
+  [n]
+  (= n (nm/from-string (str n))))
 
 (defn- rule-key [^ConstantInfo$RecursorRule r]
   [(.ctor r) (.nfields r) (.rhs r)])
 
 (defn same-decl?
   "True when `a` and `b` are the same declaration: kind, name, level params,
-   type, value, and every field an inductive type, constructor or recursor
-   record carries."
+   type, value (the raw `.value` field, so an OPAQUE's value counts too), and
+   every field an inductive type, constructor or recursor record carries.
+   Level params compare by name: an alpha-equal rename ({u} vs {v}) is a
+   different decl, so it fails closed as :resident-differs."
   [^ConstantInfo a ^ConstantInfo b]
   (and (= (.tag a) (.tag b))
        (= (.name a) (.name b))
        (= (vec (.levelParams a)) (vec (.levelParams b)))
        (= (.type a) (.type b))
-       (= (value-of a) (value-of b))
+       (= (.value a) (.value b))
        (= (.getHintsCode a) (.getHintsCode b))
        (= (.safety a) (.safety b))
        (= (.quotKind a) (.quotKind b))
@@ -117,14 +122,14 @@
   "`decls` grouped as the kernel admits them: an inductive block (its types,
    constructors and recursors) is one unit, every other decl a unit alone."
   [decls]
-  (let [by-name (into {} (map (juxt #(str (.name ^ConstantInfo %)) identity)) decls)
+  (let [by-name (into {} (map (juxt #(.name ^ConstantInfo %) identity)) decls)
         block (fn [^ConstantInfo d]
                 (cond
-                  (or (.isInduct d) (.isRecursor d)) (set (map str (.all d)))
-                  (.isCtor d) (some->> (get by-name (str (.inductName d)))
-                                       (#(.all ^ConstantInfo %)) (map str) set)))]
+                  (or (.isInduct d) (.isRecursor d)) (set (.all d))
+                  (.isCtor d) (some->> (get by-name (.inductName d))
+                                       (#(.all ^ConstantInfo %)) set)))]
     (vals (reduce (fn [units ^ConstantInfo d]
-                    (update units (or (block d) (str (.name d))) (fnil conj []) d))
+                    (update units (or (block d) [::decl (.name d)]) (fnil conj []) d))
                   {} decls))))
 
 (defn- admit-unit
@@ -151,23 +156,34 @@
    snapshot may not give a resident name another meaning. The other units
    are admitted in dependency order; a unit the kernel refuses is
    :kernel-refused, one naming a constant nothing holds (or a refused decl)
-   is :unresolved. `:refused` maps decl names to those reasons."
+   is :unresolved. `:refused` maps decl names to those reasons.
+
+   Before anything else, a decl whose kernel Name is not the Name its
+   printed string parses to (`canonical-name?`) refuses the whole snapshot
+   as :name-not-canonical: reports, `present?` and export key by that string,
+   so such a decl would be reported, skipped or attested under another
+   constant's name. Identity, readiness and units below key by Name objects."
   [^Env base decls]
   (let [name-of #(str (.name ^ConstantInfo %))
         resident #(env/lookup base (.name ^ConstantInfo %))
+        uncanonical (into {} (for [d decls
+                                   :when (not (canonical-name? (.name ^ConstantInfo d)))]
+                               [(name-of d) :name-not-canonical]))
         squatted (into {} (for [d decls
                                 :let [r (resident d)]
                                 :when (and r (not (same-decl? r d)))]
                             [(name-of d) :resident-differs]))]
-    (if (seq squatted)
-      {:env base :refused squatted}
+    (cond
+      (seq uncanonical) {:env base :refused uncanonical}
+      (seq squatted) {:env base :refused squatted}
+      :else
       (let [units (remove #(every? resident %) (admission-units decls))
             needs (into {} (map (fn [unit]
-                                  (let [own (set (map name-of unit))]
+                                  (let [own (set (map #(.name ^ConstantInfo %) unit))]
                                     [unit (remove own (mapcat decl-refs unit))])))
                         units)]
         (loop [e base pending units refused {}]
-          (let [held? #(some? (env/lookup e (nm/from-string %)))
+          (let [held? #(some? (env/lookup e %))
                 ready (filter #(every? held? (needs %)) pending)]
             (if (empty? ready)
               {:env e
@@ -184,7 +200,9 @@
   (overlay [_] (vec (.allConstants ^Env @state)))
   (present? [_ decl-name] (some? (env/lookup @state (nm/from-string decl-name))))
   (add-decl! [_ decl] (swap! state #(.addConstant ^Env % decl)) nil)
-  (verify [_ decl] (boolean (env/verifies? @state (.type decl) (.value decl)))))
+  (verify [_ decl] (boolean (env/verifies? @state (.type decl) (.value decl))))
+  ports/IDeclResidency
+  (resident? [_ decl] (some? (env/lookup @state (.name ^ConstantInfo decl)))))
 
 (defrecord LiveAnsatzEnv []
   ports/IProofEnv
@@ -213,10 +231,13 @@
   (decl-name [_ decl] (str (.name decl)))
   (theorem? [_ decl] (= thm-tag (int (.tag decl))))
 
+  ports/IDeclResidency
+  (resident? [_ decl]
+    (some? (env/lookup (kernel-env) (.name ^ConstantInfo decl))))
+
   ports/IDeclRefs
   (refs [_ decl]
-    (vec (into (const-names (.type decl))
-               (some-> (.value decl) const-names))))
+    (mapv str (decl-refs decl)))
 
   ports/IProver
   (define! [_ forms]
