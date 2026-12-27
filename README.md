@@ -5,7 +5,7 @@
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.hive-agi/hive-ansatz.svg)](https://clojars.org/io.github.hive-agi/hive-ansatz)
 [![cljdoc](https://cljdoc.org/badge/io.github.hive-agi/hive-ansatz)](https://cljdoc.org/d/io.github.hive-agi/hive-ansatz/CURRENT)
 [![release](https://github.com/hive-agi/hive-ansatz/actions/workflows/release.yml/badge.svg)](https://github.com/hive-agi/hive-ansatz/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT + No Capture License 1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 <!-- /hive-badges -->
 
@@ -66,3 +66,8 @@ clj -Sdeps "$(cat local.deps.edn)" -M:test ...
 ```bash
 clj -M:test -e "(require 'hive-ansatz.snapshot-test 'hive-ansatz.recipes-test)(let [r (clojure.test/run-all-tests #\"hive-ansatz.*-test\")](shutdown-agents)(System/exit (+ (:fail r)(:error r))))"
 ```
+
+## License
+
+MIT + No Capture License 1.1 (source-available, not OSI open source); see
+[LICENSE](LICENSE). Versions up to 0.1.7 were published under MIT and stay so.
